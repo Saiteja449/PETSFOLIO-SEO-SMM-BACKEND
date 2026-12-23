@@ -731,6 +731,9 @@ export async function getBiMarketing(req, res) {
 
       let bYtViews = 0;
       let bYtSubs = 0;
+      let bYtLikes = 0;
+      let bYtComments = 0;
+      let bYtWatchTime = 0;
       if (bYtAcct) {
         const acctIdStr = String(bYtAcct._id);
         allYtInsights
@@ -738,8 +741,17 @@ export async function getBiMarketing(req, res) {
           .forEach((i) => {
             bYtViews += i.views || 0;
             bYtSubs += i.subscribersGained || 0;
+            bYtLikes += i.likes || 0;
+            bYtComments += i.comments || 0;
+            bYtWatchTime += i.watchTimeHours || 0;
           });
       }
+
+      const bIgEngagement = bIgLikes + bIgComments;
+      const bYtEngagement = bYtLikes + bYtComments;
+      const bTotalEngagement = bIgEngagement + bYtEngagement;
+      const bEngagementRate =
+        bIgReach > 0 ? +((bIgEngagement / bIgReach) * 100).toFixed(2) : 0;
 
       const bSeoTasks = seoTasks.filter(matchCompany);
       const bSmmTasks = smmTasks.filter(matchCompany);
@@ -757,11 +769,19 @@ export async function getBiMarketing(req, res) {
         instagramConnected: Boolean(bIgAcct),
         igReach: bIgReach,
         igImpressions: bIgImpressions,
-        igEngagement: bIgLikes + bIgComments,
+        igLikes: bIgLikes,
+        igComments: bIgComments,
+        igEngagement: bIgEngagement,
+        igEngagementRate: bEngagementRate,
         igPosts: bIgPosts,
         youtubeConnected: Boolean(bYtAcct),
         ytViews: bYtViews,
         ytSubs: bYtSubs,
+        ytLikes: bYtLikes,
+        ytComments: bYtComments,
+        ytEngagement: bYtEngagement,
+        ytWatchTime: +bYtWatchTime.toFixed(1),
+        totalEngagement: bTotalEngagement,
         metaAdsConfigured: metaConfigured,
         metaAdAccountId: bAd?.metaAds?.adAccountId || "",
         metaSpend: metaConfigured ? +(metaSnap.spend || 0).toFixed(2) : 0,
