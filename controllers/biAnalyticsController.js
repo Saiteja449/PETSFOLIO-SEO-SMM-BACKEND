@@ -501,66 +501,88 @@ export async function getBiMarketing(req, res) {
     const seoDeliverablesCompleted = seoTasks.filter((t) => isTaskCompleted(t)).length;
     const smmDeliverablesCompleted = smmTasks.filter((t) => isTaskCompleted(t)).length;
 
-    // B. Connected Accounts (strictly scoped by brand when a brand is selected)
+    // B. Connected Accounts (aggregate ALL brands when "All Brands" is selected)
     const acctQuery = companyFilter ? { companyId: companyFilter } : {};
-    const [googleAccount, gaProperty, instagramAccount, youtubeAccount, adConfigs] =
-      await Promise.all([
-        GoogleAccount.findOne(acctQuery).lean(),
-        GaProperty.findOne(acctQuery).lean(),
-        InstagramAccount.findOne(acctQuery).lean(),
-        YoutubeAccount.findOne(acctQuery).lean(),
-        BrandAdConfig.find(isSpecificBrand ? { companyId } : {}).lean(),
-      ]);
+    const companyListQuery = { active: { $ne: false } };
+    if (isSpecificBrand) {
+      companyListQuery.$or = [
+        { id: companyId },
+        { id: new RegExp(`^${String(companyId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+        { name: new RegExp(`^${String(companyId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+      ];
+    }
 
-    // C. Real Instagram Insights & Posts (no fake multipliers)
+    const [
+      companiesList,
+      googleAccounts,
+      gaProperties,
+      instagramAccounts,
+      youtubeAccounts,
+      adConfigs,
+    ] = await Promise.all([
+      Company.find(companyListQuery).lean(),
+      GoogleAccount.find(acctQuery).lean(),
+      GaProperty.find(acctQuery).lean(),
+      InstagramAccount.find(acctQuery).lean(),
+      YoutubeAccount.find(acctQuery).lean(),
+      BrandAdConfig.find(isSpecificBrand ? { companyId } : {}).lean(),
+    ]);
+
+    const googleAccount = googleAccounts[0] || null;
+    const gaProperty = gaProperties[0] || null;
+
+    // C. Real Instagram Insights & Posts across ALL matching accounts
+    const igAccountIds = instagramAccounts.map((a) => a._id);
+    const [allIgInsights, allIgPosts] =
+      igAccountIds.length > 0
+        ? await Promise.all([
+            InstagramInsight.find({
+              accountId: { $in: igAccountIds },
+              date: { $gte: start, $lte: end },
+            }).lean(),
+            InstagramPost.find({
+              accountId: { $in: igAccountIds },
+              timestamp: { $gte: start, $lte: end },
+            }).lean(),
+          ])
+        : [[], []];
+
     let igReach = 0;
     let igImpressions = 0;
     let igLikes = 0;
     let igComments = 0;
-    let igPostsCount = 0;
+    let igPostsCount = allIgPosts.length;
     let igReelsCount = 0;
 
-    if (instagramAccount) {
-      const igInsights = await InstagramInsight.find({
-        accountId: instagramAccount._id,
-        date: { $gte: start, $lte: end },
-      }).lean();
+    allIgInsights.forEach((item) => {
+      igReach += item.reach || 0;
+      igImpressions += item.impressions || 0;
+    });
+    allIgPosts.forEach((post) => {
+      igLikes += post.likes || 0;
+      igComments += post.comments || 0;
+      if (post.mediaType === "VIDEO") igReelsCount++;
+    });
 
-      igInsights.forEach((item) => {
-        igReach += item.reach || 0;
-        igImpressions += item.impressions || 0;
-      });
+    // D. Real YouTube Insights across ALL matching accounts
+    const ytAccountIds = youtubeAccounts.map((a) => a._id);
+    const allYtInsights =
+      ytAccountIds.length > 0
+        ? await YoutubeInsight.find({
+            accountId: { $in: ytAccountIds },
+            date: { $gte: start, $lte: end },
+          }).lean()
+        : [];
 
-      const igPosts = await InstagramPost.find({
-        accountId: instagramAccount._id,
-        timestamp: { $gte: start, $lte: end },
-      }).lean();
-
-      igPostsCount = igPosts.length;
-      igPosts.forEach((post) => {
-        igLikes += post.likes || 0;
-        igComments += post.comments || 0;
-        if (post.mediaType === "VIDEO") igReelsCount++;
-      });
-    }
-
-    // D. Real YouTube Insights
     let ytViews = 0;
     let ytSubs = 0;
     let ytWatchTime = 0;
 
-    if (youtubeAccount) {
-      const ytInsights = await YoutubeInsight.find({
-        accountId: youtubeAccount._id,
-        date: { $gte: start, $lte: end },
-      }).lean();
-
-      ytInsights.forEach((item) => {
-        ytViews += item.views || 0;
-        ytSubs += item.subscribersGained || 0;
-        ytWatchTime += item.watchTimeHours || 0;
-      });
-    }
+    allYtInsights.forEach((item) => {
+      ytViews += item.views || 0;
+      ytSubs += item.subscribersGained || 0;
+      ytWatchTime += item.watchTimeHours || 0;
+    });
 
     // E. Brand-Wise Meta Ads & Google Ads (real synced snapshots only)
     const aggregateAds = (platformKey, snapshotKey) => {
@@ -671,20 +693,107 @@ export async function getBiMarketing(req, res) {
       };
     });
 
+    // G. Brand-Wise Breakdown (GA4, Instagram, YouTube, Meta Ads, Google Ads, Deliverables)
+    const brandBreakdown = companiesList.map((comp) => {
+      const keys = new Set(
+        [comp.id, comp._id?.toString(), comp.name]
+          .filter(Boolean)
+          .map(normalizeText),
+      );
+      const matchCompany = (doc) => keys.has(normalizeText(doc?.companyId));
+
+      const bGa = gaProperties.find(matchCompany);
+      const bGoogle = googleAccounts.find(matchCompany);
+      const bIgAcct = instagramAccounts.find(matchCompany);
+      const bYtAcct = youtubeAccounts.find(matchCompany);
+      const bAd = adConfigs.find(matchCompany);
+
+      let bIgReach = 0;
+      let bIgImpressions = 0;
+      let bIgLikes = 0;
+      let bIgComments = 0;
+      let bIgPosts = 0;
+      if (bIgAcct) {
+        const acctIdStr = String(bIgAcct._id);
+        allIgInsights
+          .filter((i) => String(i.accountId) === acctIdStr)
+          .forEach((i) => {
+            bIgReach += i.reach || 0;
+            bIgImpressions += i.impressions || 0;
+          });
+        const posts = allIgPosts.filter((p) => String(p.accountId) === acctIdStr);
+        bIgPosts = posts.length;
+        posts.forEach((p) => {
+          bIgLikes += p.likes || 0;
+          bIgComments += p.comments || 0;
+        });
+      }
+
+      let bYtViews = 0;
+      let bYtSubs = 0;
+      if (bYtAcct) {
+        const acctIdStr = String(bYtAcct._id);
+        allYtInsights
+          .filter((i) => String(i.accountId) === acctIdStr)
+          .forEach((i) => {
+            bYtViews += i.views || 0;
+            bYtSubs += i.subscribersGained || 0;
+          });
+      }
+
+      const bSeoTasks = seoTasks.filter(matchCompany);
+      const bSmmTasks = smmTasks.filter(matchCompany);
+      const metaSnap = bAd?.metaAdsSnapshot || {};
+      const googleSnap = bAd?.googleAdsSnapshot || {};
+      const metaConfigured = Boolean(bAd?.metaAds?.enabled && bAd?.metaAds?.adAccountId);
+      const googleConfigured = Boolean(bAd?.googleAds?.enabled && bAd?.googleAds?.customerId);
+
+      return {
+        companyId: comp.id || String(comp._id),
+        brandName: comp.name,
+        gaConfigured: Boolean(bGa),
+        googleConnected: Boolean(bGoogle),
+        gaPropertyName: bGa?.propertyName || null,
+        instagramConnected: Boolean(bIgAcct),
+        igReach: bIgReach,
+        igImpressions: bIgImpressions,
+        igEngagement: bIgLikes + bIgComments,
+        igPosts: bIgPosts,
+        youtubeConnected: Boolean(bYtAcct),
+        ytViews: bYtViews,
+        ytSubs: bYtSubs,
+        metaAdsConfigured: metaConfigured,
+        metaAdAccountId: bAd?.metaAds?.adAccountId || "",
+        metaSpend: metaConfigured ? +(metaSnap.spend || 0).toFixed(2) : 0,
+        metaImpressions: metaConfigured ? metaSnap.impressions || 0 : 0,
+        metaClicks: metaConfigured ? metaSnap.clicks || 0 : 0,
+        metaConversions: metaConfigured ? +(metaSnap.conversions || 0).toFixed(2) : 0,
+        metaLastSyncStatus: bAd?.metaAds?.lastSyncStatus || "idle",
+        metaLastSyncedAt: bAd?.metaAds?.lastSyncedAt || null,
+        googleAdsConfigured: googleConfigured,
+        googleSpend: googleConfigured ? +(googleSnap.spend || 0).toFixed(2) : 0,
+        googleClicks: googleConfigured ? googleSnap.clicks || 0 : 0,
+        googleConversions: googleConfigured ? +(googleSnap.conversions || 0).toFixed(2) : 0,
+        seoDeliverablesCompleted: bSeoTasks.filter((t) => isTaskCompleted(t)).length,
+        smmDeliverablesCompleted: bSmmTasks.filter((t) => isTaskCompleted(t)).length,
+      };
+    });
+
     res.json({
       success: true,
       data: {
         seo: {
-          googleConnected: Boolean(googleAccount),
-          propertyConfigured: Boolean(gaProperty),
+          googleConnected: googleAccounts.length > 0,
+          propertyConfigured: gaProperties.length > 0,
+          configuredBrandsCount: gaProperties.length,
           propertyName: gaProperty?.propertyName || null,
           seoTasksAssigned: seoTasks.length,
           seoDeliverablesCompleted,
           websiteClicks: clicks.filter((c) => normalizeText(c.platform) === "website").length,
         },
         smm: {
-          instagramConnected: Boolean(instagramAccount),
-          youtubeConnected: Boolean(youtubeAccount),
+          instagramConnected: instagramAccounts.length > 0,
+          youtubeConnected: youtubeAccounts.length > 0,
           smmTasksAssigned: smmTasks.length,
           smmDeliverablesCompleted,
           totalReach: igReach,
@@ -707,6 +816,7 @@ export async function getBiMarketing(req, res) {
           metaAds: metaAdsSummary,
           googleAds: googleAdsSummary,
         },
+        brandBreakdown,
         channelMatrix,
       },
     });

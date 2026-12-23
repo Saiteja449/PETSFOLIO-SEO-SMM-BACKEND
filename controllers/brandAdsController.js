@@ -217,7 +217,40 @@ export const saveBrandAdConfig = async (req, res) => {
   }
 };
 
-// Helper: Fetch Meta Ads Insights for one brand using brand's stored Ad Account ID & token (or global fallback)
+const META_CONVERSION_TYPES = new Set([
+  "purchase",
+  "lead",
+  "onsite_conversion.lead_grouped",
+  "complete_registration",
+  "onsite_conversion.messaging_conversation_started_7d",
+  "onsite_conversion.total_messaging_connection",
+  "messaging_first_reply",
+]);
+
+const extractMetaConversions = (actions = []) => {
+  if (!Array.isArray(actions)) return 0;
+  // Prefer direct purchase/lead/registration; fall back to messaging conversations
+  const primary = actions
+    .filter((a) =>
+      ["purchase", "lead", "onsite_conversion.lead_grouped", "complete_registration"].includes(
+        a.action_type,
+      ),
+    )
+    .reduce((sum, a) => sum + parseFloat(a.value || 0), 0);
+  if (primary > 0) return primary;
+
+  // Messaging campaigns (avoid double-counting overlapping messaging action types)
+  const msgStarted = actions.find(
+    (a) => a.action_type === "onsite_conversion.messaging_conversation_started_7d",
+  );
+  if (msgStarted) return parseFloat(msgStarted.value || 0);
+
+  return actions
+    .filter((a) => META_CONVERSION_TYPES.has(a.action_type))
+    .reduce((max, a) => Math.max(max, parseFloat(a.value || 0)), 0);
+};
+
+// Helper: Fetch Meta Ads Insights for one brand (supports multiple comma-separated Ad Account IDs)
 async function syncMetaAdsForBrand(doc, startDate, endDate) {
   const rawAccountId = doc.metaAds?.adAccountId || "";
   const token = doc.metaAds?.accessToken || process.env.META_ADS_ACCESS_TOKEN || "";
@@ -232,91 +265,143 @@ async function syncMetaAdsForBrand(doc, startDate, endDate) {
     return { success: false, error: doc.metaAds.lastSyncError };
   }
 
-  const normalizedActId = rawAccountId.startsWith("act_")
-    ? rawAccountId
-    : `act_${rawAccountId}`;
+  const accountIds = Array.from(
+    new Set(
+      rawAccountId
+        .split(/[,\s]+/)
+        .map((id) => id.trim())
+        .filter(Boolean)
+        .map((id) => (id.startsWith("act_") ? id : `act_${id}`)),
+    ),
+  );
+
+  if (accountIds.length === 0) {
+    return { skipped: true, reason: "No valid Meta Ad Account ID provided." };
+  }
 
   try {
     const timeRange = JSON.stringify({ since: startDate, until: endDate });
-    const summaryUrl = `https://graph.facebook.com/v21.0/${normalizedActId}/insights`;
-    const [summaryRes, campaignsRes] = await Promise.all([
-      axios.get(summaryUrl, {
-        params: {
-          access_token: token,
-          time_range: timeRange,
-          fields:
-            "spend,impressions,clicks,reach,ctr,cpc,actions,action_values,purchase_roas",
-        },
-        timeout: 15000,
-      }),
-      axios.get(`https://graph.facebook.com/v21.0/${normalizedActId}/campaigns`, {
-        params: {
-          access_token: token,
-          fields:
-            `id,name,status,insights.time_range(${timeRange}){spend,impressions,clicks,ctr,cpc,actions,purchase_roas}`,
-          limit: 25,
-        },
-        timeout: 15000,
-      }),
-    ]);
+    let totalSpend = 0;
+    let totalImpressions = 0;
+    let totalClicks = 0;
+    let totalReach = 0;
+    let totalConversions = 0;
+    let weightedRoasSum = 0;
+    let roasSpendSum = 0;
+    const allCampaigns = [];
+    const accountErrors = [];
+    let successCount = 0;
 
-    const row = summaryRes.data?.data?.[0] || {};
-    const spend = parseFloat(row.spend || 0);
-    const impressions = parseInt(row.impressions || 0, 10);
-    const clicks = parseInt(row.clicks || 0, 10);
-    const reach = parseInt(row.reach || 0, 10);
-    const ctr = parseFloat(row.ctr || 0);
-    const cpc = parseFloat(row.cpc || 0);
-    const convAction = (row.actions || []).find((a) =>
-      ["purchase", "lead", "onsite_conversion.lead_grouped", "complete_registration"].includes(
-        a.action_type,
-      ),
-    );
-    const conversions = convAction ? parseFloat(convAction.value || 0) : 0;
-    const roasEntry = (row.purchase_roas || [])[0];
-    const roas = roasEntry ? parseFloat(roasEntry.value || 0) : 0;
-    const costPerConversion = conversions > 0 ? +(spend / conversions).toFixed(2) : 0;
+    for (const normalizedActId of accountIds) {
+      try {
+        const summaryUrl = `https://graph.facebook.com/v21.0/${normalizedActId}/insights`;
+        const [summaryRes, campaignsRes] = await Promise.all([
+          axios.get(summaryUrl, {
+            params: {
+              access_token: token,
+              time_range: timeRange,
+              fields:
+                "spend,impressions,clicks,reach,ctr,cpc,actions,action_values,purchase_roas",
+            },
+            timeout: 15000,
+          }),
+          axios.get(`https://graph.facebook.com/v21.0/${normalizedActId}/campaigns`, {
+            params: {
+              access_token: token,
+              fields:
+                `id,name,status,insights.time_range(${timeRange}){spend,impressions,clicks,ctr,cpc,actions,purchase_roas}`,
+              limit: 25,
+            },
+            timeout: 15000,
+          }),
+        ]);
 
-    const campaigns = (campaignsRes.data?.data || []).map((c) => {
-      const ins = c.insights?.data?.[0] || {};
-      const cConv = (ins.actions || []).find((a) =>
-        ["purchase", "lead"].includes(a.action_type),
-      );
-      const cRoas = (ins.purchase_roas || [])[0];
-      return {
-        campaignId: c.id,
-        name: c.name,
-        status: c.status,
-        spend: parseFloat(ins.spend || 0),
-        impressions: parseInt(ins.impressions || 0, 10),
-        clicks: parseInt(ins.clicks || 0, 10),
-        ctr: parseFloat(ins.ctr || 0),
-        cpc: parseFloat(ins.cpc || 0),
-        conversions: cConv ? parseFloat(cConv.value || 0) : 0,
-        roas: cRoas ? parseFloat(cRoas.value || 0) : 0,
-      };
-    });
+        const row = summaryRes.data?.data?.[0] || {};
+        const spend = parseFloat(row.spend || 0);
+        const impressions = parseInt(row.impressions || 0, 10);
+        const clicks = parseInt(row.clicks || 0, 10);
+        const reach = parseInt(row.reach || 0, 10);
+        const conversions = extractMetaConversions(row.actions || []);
+        const roasEntry = (row.purchase_roas || [])[0];
+        const roas = roasEntry ? parseFloat(roasEntry.value || 0) : 0;
+
+        totalSpend += spend;
+        totalImpressions += impressions;
+        totalClicks += clicks;
+        totalReach += reach;
+        totalConversions += conversions;
+        if (roas > 0 && spend > 0) {
+          weightedRoasSum += roas * spend;
+          roasSpendSum += spend;
+        }
+
+        const campaigns = (campaignsRes.data?.data || []).map((c) => {
+          const ins = c.insights?.data?.[0] || {};
+          const cConv = extractMetaConversions(ins.actions || []);
+          const cRoas = (ins.purchase_roas || [])[0];
+          return {
+            campaignId: c.id,
+            name: accountIds.length > 1 ? `[${normalizedActId.replace("act_", "")}] ${c.name}` : c.name,
+            status: c.status,
+            spend: parseFloat(ins.spend || 0),
+            impressions: parseInt(ins.impressions || 0, 10),
+            clicks: parseInt(ins.clicks || 0, 10),
+            ctr: parseFloat(ins.ctr || 0),
+            cpc: parseFloat(ins.cpc || 0),
+            conversions: cConv,
+            roas: cRoas ? parseFloat(cRoas.value || 0) : 0,
+          };
+        });
+        allCampaigns.push(...campaigns);
+        successCount += 1;
+      } catch (innerErr) {
+        const msg =
+          innerErr.response?.data?.error?.message ||
+          innerErr.message ||
+          "Meta Ads API error";
+        accountErrors.push(`${normalizedActId}: ${msg}`);
+      }
+    }
+
+    if (successCount === 0) {
+      throw new Error(accountErrors.join(" | ") || "Failed to sync Meta Ads.");
+    }
+
+    const ctr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
+    const cpc = totalClicks > 0 ? totalSpend / totalClicks : 0;
+    const costPerConversion =
+      totalConversions > 0 ? +(totalSpend / totalConversions).toFixed(2) : 0;
+    const roas = roasSpendSum > 0 ? weightedRoasSum / roasSpendSum : 0;
 
     doc.metaAdsSnapshot = {
       startDate,
       endDate,
-      spend,
-      impressions,
-      clicks,
-      reach,
+      spend: +totalSpend.toFixed(2),
+      impressions: totalImpressions,
+      clicks: totalClicks,
+      reach: totalReach,
       ctr: +ctr.toFixed(2),
       cpc: +cpc.toFixed(2),
-      conversions,
+      conversions: +totalConversions.toFixed(2),
       costPerConversion,
       roas: +roas.toFixed(2),
-      campaigns,
+      campaigns: allCampaigns.slice(0, 50),
       syncedAt: new Date(),
     };
     doc.metaAds.lastSyncedAt = new Date();
-    doc.metaAds.lastSyncStatus = "success";
-    doc.metaAds.lastSyncError = "";
+    doc.metaAds.lastSyncStatus = accountErrors.length > 0 ? "error" : "success";
+    doc.metaAds.lastSyncError =
+      accountErrors.length > 0
+        ? `Partial sync (${successCount}/${accountIds.length}): ${accountErrors.join(" | ")}`
+        : "";
 
-    return { success: true, snapshot: doc.metaAdsSnapshot };
+    return {
+      success: true,
+      syncedAccounts: successCount,
+      totalAccounts: accountIds.length,
+      warnings: accountErrors,
+      snapshot: doc.metaAdsSnapshot,
+    };
   } catch (err) {
     const msg =
       err.response?.data?.error?.message || err.message || "Meta Ads API error";
