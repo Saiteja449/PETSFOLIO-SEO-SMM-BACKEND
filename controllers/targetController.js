@@ -153,13 +153,35 @@ const generateMonthlyTasks = (targetGoal, placementWorkingDays) => {
   }];
 };
 
-const getCurrentMonthRange = (referenceDate) => {
-  const start = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), 1);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(referenceDate.getFullYear(), referenceDate.getMonth() + 1, 0);
-  end.setHours(23, 59, 59, 999);
+const IST_TIMEZONE = 'Asia/Kolkata';
+
+export const getISTDateParts = (referenceDate = new Date()) => {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const parts = formatter.formatToParts(referenceDate);
+  const year = Number.parseInt(parts.find((p) => p.type === 'year').value, 10);
+  const month = Number.parseInt(parts.find((p) => p.type === 'month').value, 10) - 1;
+  const day = Number.parseInt(parts.find((p) => p.type === 'day').value, 10);
+  return { year, month, day };
+};
+
+export const getISTToday = (referenceDate = new Date()) => {
+  const { year, month, day } = getISTDateParts(referenceDate);
+  return new Date(year, month, day, 0, 0, 0, 0);
+};
+
+export const getISTMonthRange = (referenceDate = new Date()) => {
+  const { year, month } = getISTDateParts(referenceDate);
+  const start = new Date(year, month, 1, 0, 0, 0, 0);
+  const end = new Date(year, month + 1, 0, 23, 59, 59, 999);
   return { start, end };
 };
+
+const getCurrentMonthRange = (referenceDate) => getISTMonthRange(referenceDate);
 
 const getTaskGenerationContext = async (assignment, user, employeeId, companyId) => {
   const actualTemplateId =
@@ -209,17 +231,15 @@ const getTaskGenerationContext = async (assignment, user, employeeId, companyId)
   };
 };
 
-export const generateBatchTasks = async (employeeId, companyId, assignments) => {
+export const generateBatchTasks = async (employeeId, companyId, assignments, referenceDate = new Date()) => {
   try {
     const user = await User.findById(employeeId);
     if (!user) return;
 
     const tasksToInsert = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const currentYear = today.getFullYear();
-    const currentMonth = today.getMonth();
-    const { start: monthStart, end: monthEnd } = getCurrentMonthRange(today);
+    const { year: currentYear, month: currentMonth, day: currentDay } = getISTDateParts(referenceDate);
+    const today = new Date(currentYear, currentMonth, currentDay, 0, 0, 0, 0);
+    const { start: monthStart, end: monthEnd } = getCurrentMonthRange(referenceDate);
 
     const allHolidays = await Holiday.find({});
     const holidaySet = buildHolidaySet(allHolidays);
@@ -294,10 +314,17 @@ export const generateBatchTasks = async (employeeId, companyId, assignments) => 
         endDate: { $gte: monthStart }
       });
 
+      const delegations =
+        currentTarget?.delegations?.length > 0
+          ? currentTarget.delegations
+          : Array.isArray(assignment.delegations)
+            ? assignment.delegations
+            : [];
+
       const newDocs = adjustedEntries.map((entry) => {
         const doc = buildDocument(entry);
-        if (currentTarget && currentTarget.delegations && currentTarget.delegations.length > 0) {
-          doc.subTasks = currentTarget.delegations.map(d => ({
+        if (delegations.length > 0) {
+          doc.subTasks = delegations.map(d => ({
             assignedToInternId: d.internId,
             assignedByEmployeeId: employeeId,
             targetQuantity: d.targetQuantity,
