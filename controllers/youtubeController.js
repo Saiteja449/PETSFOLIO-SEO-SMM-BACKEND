@@ -1,6 +1,7 @@
 import YoutubeAccount from "../models/YoutubeAccount.js";
 import YoutubeInsight from "../models/YoutubeInsight.js";
 import GoogleAccount from "../models/GoogleAccount.js";
+import GaProperty from "../models/GaProperty.js";
 import { google } from "googleapis";
 import { notifyAdminsOfApiError } from '../utils/notificationHelper.js';
 
@@ -65,52 +66,62 @@ export const connectYoutubeAccount = async (req, res) => {
       await googleAccount.save();
     }
 
-    // Fetch user channel information using YouTube Data API v3
-    const youtube = google.youtube({
-      version: "v3",
-      auth: client,
-    });
+    // Fetch user channel information using YouTube Data API v3 (non-fatal so GA4-only accounts still connect!)
+    let account = null;
+    let youtubeWarning = null;
+    try {
+      const youtube = google.youtube({
+        version: "v3",
+        auth: client,
+      });
 
-    const channelRes = await youtube.channels.list({
-      part: "snippet,id",
-      mine: true,
-    });
+      const channelRes = await youtube.channels.list({
+        part: "snippet,id",
+        mine: true,
+      });
 
-    if (!channelRes.data.items || channelRes.data.items.length === 0) {
-      return res
-        .status(404)
-        .json({
-          success: false,
-          message: "No YouTube channel found for this account.",
+      if (!channelRes.data.items || channelRes.data.items.length === 0) {
+        youtubeWarning = "Google account connected for Analytics, but no YouTube channel was found for this account.";
+      } else {
+        const channel = channelRes.data.items[0];
+        account = await YoutubeAccount.findOne({
+          channelId: channel.id,
+          companyId,
         });
+
+        if (account) {
+          account.accessToken = tokens.access_token;
+          if (tokens.refresh_token) {
+            account.refreshToken = tokens.refresh_token;
+          }
+          account.channelTitle = channel.snippet.title;
+          await account.save();
+        } else {
+          account = new YoutubeAccount({
+            companyId,
+            channelId: channel.id,
+            channelTitle: channel.snippet.title,
+            accessToken: tokens.access_token,
+            refreshToken: tokens.refresh_token || "",
+          });
+          await account.save();
+        }
+      }
+    } catch (ytErr) {
+      youtubeWarning = ytErr.message || "YouTube API error (Google Analytics account was still connected).";
+      console.warn("YouTube step skipped during Google connect:", youtubeWarning);
+      await notifyAdminsOfApiError("YouTube API", youtubeWarning, companyId);
     }
 
-    const channel = channelRes.data.items[0];
-
-    // Check if account already exists
-    let account = await YoutubeAccount.findOne({
-      channelId: channel.id,
-      companyId,
-    });
-
-    if (account) {
-      // Update existing account tokens
-      account.accessToken = tokens.access_token;
-      if (tokens.refresh_token) {
-        account.refreshToken = tokens.refresh_token;
-      }
-      account.channelTitle = channel.snippet.title;
-      await account.save();
-    } else {
-      // Create new account
-      account = new YoutubeAccount({
-        companyId,
-        channelId: channel.id,
-        channelTitle: channel.snippet.title,
-        accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token || "",
+    if (!account) {
+      return res.status(200).json({
+        success: true,
+        message: youtubeWarning || "Google account connected for Analytics.",
+        googleConnected: true,
+        youtubeConnected: false,
+        warning: youtubeWarning,
+        data: { googleAccount },
       });
-      await account.save();
     }
 
     res.status(200).json({
@@ -293,11 +304,19 @@ export const disconnectYoutubeAccount = async (req, res) => {
         .status(400)
         .json({ success: false, message: "Company ID is required" });
     }
-    await YoutubeAccount.deleteMany({ companyId });
-    await GoogleAccount.deleteMany({ companyId });
+    const existingYt = await YoutubeAccount.find({ companyId }).select("_id").lean();
+    const ytIds = existingYt.map((a) => a._id);
+    if (ytIds.length > 0) {
+      await YoutubeInsight.deleteMany({ accountId: { $in: ytIds } });
+    }
+    await Promise.all([
+      YoutubeAccount.deleteMany({ companyId }),
+      GoogleAccount.deleteMany({ companyId }),
+      GaProperty.deleteMany({ companyId }),
+    ]);
     res
       .status(200)
-      .json({ success: true, message: "Google disconnected successfully" });
+      .json({ success: true, message: "Google / Analytics disconnected successfully" });
   } catch (error) {
     console.error("Error disconnecting account:", error);
     res.status(500).json({ success: false, message: "Server error" });
