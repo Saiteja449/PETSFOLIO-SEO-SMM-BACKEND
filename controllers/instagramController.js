@@ -7,11 +7,45 @@ import { notifyAdminsOfApiError } from '../utils/notificationHelper.js';
 
 // Helper: Fetch latest Instagram posts & engagement from Graph API and persist to InstagramPost
 async function syncInstagramPostsForAccount(account) {
-  if (!account || !account.instagramBusinessAccountId || !account.pageAccessToken) {
+  if (!account || !account.pageAccessToken) {
     return [];
   }
+
+  let igId = String(account.instagramBusinessAccountId || "").trim();
+
+  // If missing or not numeric (e.g., manual handle like "petsfolio"), try resolving via facebookPageId
+  if ((!igId || !/^\d+$/.test(igId)) && account.facebookPageId) {
+    try {
+      const pageRes = await axios.get(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(account.facebookPageId)}`,
+        {
+          params: {
+            fields: "instagram_business_account",
+            access_token: account.pageAccessToken,
+          },
+          timeout: 15000,
+        },
+      );
+      const resolvedId = pageRes.data?.instagram_business_account?.id;
+      if (resolvedId) {
+        igId = String(resolvedId);
+        account.instagramBusinessAccountId = igId;
+        await account.save();
+      }
+    } catch (resolveErr) {
+      const detail = resolveErr.response?.data?.error?.message || resolveErr.message;
+      console.warn(`Could not resolve IG Business ID from Page '${account.facebookPageId}': ${detail}`);
+    }
+  }
+
+  if (!igId || !/^\d+$/.test(igId)) {
+    throw new Error(
+      `Invalid or missing Instagram Business Account ID ('${igId || "empty"}'). Must be a numeric IG Business ID.`,
+    );
+  }
+
   const igRes = await axios.get(
-    `https://graph.facebook.com/v25.0/${account.instagramBusinessAccountId}/media`,
+    `https://graph.facebook.com/v21.0/${igId}/media`,
     {
       params: {
         fields:
@@ -115,7 +149,8 @@ export const connectInstagramAccount = async (req, res) => {
       const synced = await syncInstagramPostsForAccount(account);
       postsSynced = synced.length;
     } catch (syncErr) {
-      console.warn("Initial Instagram post sync failed:", syncErr.message);
+      const detail = syncErr.response?.data?.error?.message || syncErr.message;
+      console.warn("Initial Instagram post sync failed:", detail);
     }
 
     res.status(200).json({ success: true, data: account, postsSynced });
@@ -271,8 +306,9 @@ export const getCompanyInstagramPosts = async (req, res) => {
     try {
       postsData = await syncInstagramPostsForAccount(account);
     } catch (err) {
-      console.warn("Instagram Graph API error fetching media:", err.message);
-      await notifyAdminsOfApiError("Instagram API", err.message, companyId);
+      const detail = err.response?.data?.error?.message || err.message;
+      console.warn(`Instagram Graph API error fetching media (${companyId}, igId=${account.instagramBusinessAccountId}):`, detail);
+      await notifyAdminsOfApiError("Instagram API", detail, companyId);
       // Fall back to last synced real posts from MongoDB (no fake mock data)
       const cached = await InstagramPost.find({ accountId: account._id })
         .sort({ timestamp: -1 })
