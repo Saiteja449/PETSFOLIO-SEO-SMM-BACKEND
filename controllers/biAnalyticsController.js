@@ -12,17 +12,29 @@ import InstagramInsight from "../models/InstagramInsight.js";
 import InstagramPost from "../models/InstagramPost.js";
 import YoutubeAccount from "../models/YoutubeAccount.js";
 import YoutubeInsight from "../models/YoutubeInsight.js";
+import BrandAdConfig from "../models/BrandAdConfig.js";
+import {
+  buildCompanyMatchValues,
+  isTaskCompleted,
+  isTaskMissed,
+  normalizeText,
+  parseTaskDate,
+  summarizeTasksExact,
+} from "../utils/biTaskUtils.js";
 
 // Helper to parse date range or default to current month
 function parseDateRange(query) {
   const now = new Date();
-  let start = query.startDate ? new Date(query.startDate) : new Date(now.getFullYear(), now.getMonth(), 1);
-  let end = query.endDate ? new Date(query.endDate) : new Date(now.getFullYear(), now.getMonth() + 1, 0);
+  const start = query.startDate
+    ? parseTaskDate(query.startDate) || new Date(now.getFullYear(), now.getMonth(), 1)
+    : new Date(now.getFullYear(), now.getMonth(), 1);
+  const end = query.endDate
+    ? parseTaskDate(query.endDate) || new Date(now.getFullYear(), now.getMonth() + 1, 0)
+    : new Date(now.getFullYear(), now.getMonth() + 1, 0);
 
   start.setHours(0, 0, 0, 0);
   end.setHours(23, 59, 59, 999);
 
-  // Compute equivalent duration previous period for MoM comparison
   const durationMs = end.getTime() - start.getTime();
   const prevEnd = new Date(start.getTime() - 1);
   const prevStart = new Date(prevEnd.getTime() - durationMs);
@@ -31,10 +43,9 @@ function parseDateRange(query) {
   return { start, end, prevStart, prevEnd };
 }
 
-// Calculate working days (excluding Sundays) in range
 function calculateWorkingDays(startDate, endDate) {
   let count = 0;
-  let cur = new Date(startDate);
+  const cur = new Date(startDate);
   cur.setHours(0, 0, 0, 0);
   const finish = new Date(endDate);
   finish.setHours(23, 59, 59, 999);
@@ -46,12 +57,41 @@ function calculateWorkingDays(startDate, endDate) {
   return count || 1;
 }
 
-// Calculate growth percentage: ((curr - prev) / prev) * 100
 function calcGrowth(current, previous) {
   if (!previous || previous === 0) {
     return current > 0 ? 100 : 0;
   }
   return Math.round(((current - previous) / previous) * 100);
+}
+
+// Resolve a brand filter (slug id, _id, or name) to regex matchers
+async function buildCompanyFilter(companyId) {
+  if (!companyId || companyId === "all") return null;
+  const comp = await Company.findOne({
+    $or: [
+      { id: companyId },
+      { id: new RegExp(`^${String(companyId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+      { name: new RegExp(`^${String(companyId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+    ],
+  }).lean();
+  const regexes = comp
+    ? buildCompanyMatchValues(comp)
+    : [new RegExp(`^${String(companyId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i")];
+  return { $in: regexes };
+}
+
+// Match tasks whose effective dueDate (or createdAt when dueDate is absent) falls inside [start, end],
+// excluding archived tasks to match Manager/Brand/Employee/Intern Overviews exactly.
+function buildTaskPeriodQuery(baseMatch, start, end) {
+  return {
+    ...baseMatch,
+    isArchived: { $ne: true },
+    $or: [
+      { dueDate: { $gte: start, $lte: end } },
+      { dueDate: null, createdAt: { $gte: start, $lte: end } },
+      { dueDate: { $exists: false }, createdAt: { $gte: start, $lte: end } },
+    ],
+  };
 }
 
 // 1. Unified BI Dashboard Overview
@@ -61,129 +101,85 @@ export async function getBiOverview(req, res) {
     const { companyId, department } = req.query;
 
     const taskMatch = {};
-    if (companyId && companyId !== "all") {
-      taskMatch.companyId = companyId;
-    }
+    const companyFilter = await buildCompanyFilter(companyId);
+    if (companyFilter) taskMatch.companyId = companyFilter;
     if (department && department !== "all") {
       taskMatch.department = new RegExp(`^${department}$`, "i");
     }
 
     // 1. Headcount metrics
-    const users = await User.find({}).select("name role department isBlocked assignedCompanies").lean();
+    const users = await User.find({})
+      .select("name role department isBlocked assignedCompanies")
+      .lean();
     const totalEmployees = users.filter((u) => u.role === "employee").length;
     const activeEmployees = users.filter((u) => u.role === "employee" && !u.isBlocked).length;
     const totalInterns = users.filter((u) => u.role === "intern").length;
     const activeInterns = users.filter((u) => u.role === "intern" && !u.isBlocked).length;
     const totalManagers = users.filter((u) => u.role === "manager").length;
 
-    // 2. Current period tasks
-    const currentTasksQuery = {
-      ...taskMatch,
-      $or: [
-        { dueDate: { $gte: start, $lte: end } },
-        { createdAt: { $gte: start, $lte: end } },
-      ],
-    };
-    const currentTasks = await Task.find(currentTasksQuery).lean();
+    // 2. Current & previous period tasks (strictly scoped by dueDate, excluding archived)
+    const currentTasks = await Task.find(buildTaskPeriodQuery(taskMatch, start, end)).lean();
+    const prevTasks = await Task.find(buildTaskPeriodQuery(taskMatch, prevStart, prevEnd)).lean();
 
-    // 3. Previous period tasks for MoM comparison
-    const prevTasksQuery = {
-      ...taskMatch,
-      $or: [
-        { dueDate: { $gte: prevStart, $lte: prevEnd } },
-        { createdAt: { $gte: prevStart, $lte: prevEnd } },
-      ],
-    };
-    const prevTasks = await Task.find(prevTasksQuery).lean();
+    const currentStats = summarizeTasksExact(currentTasks);
+    const prevStats = summarizeTasksExact(prevTasks);
 
-    const now = new Date();
-
-    // Helper to compute task stats
-    const summarizeTasks = (taskList) => {
-      let completed = 0;
-      let inprogress = 0;
-      let overdue = 0;
-      let pending = 0;
-
-      taskList.forEach((t) => {
-        const isDone = t.status === "completed" || (t.targetQuantity > 0 && t.completedQuantity >= t.targetQuantity);
-        if (isDone) {
-          completed++;
-        } else {
-          const due = t.dueDate ? new Date(t.dueDate) : null;
-          if (due && due < now) {
-            overdue++;
-          } else if (t.status === "inprogress") {
-            inprogress++;
-          } else {
-            pending++;
-          }
-        }
-      });
-
-      const total = taskList.length;
-      const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
-      return { total, completed, inprogress, pending, overdue, completionRate };
-    };
-
-    const currentStats = summarizeTasks(currentTasks);
-    const prevStats = summarizeTasks(prevTasks);
-
-    // Growth indicators
     const growth = {
       totalTasksGrowth: calcGrowth(currentStats.total, prevStats.total),
       completedGrowth: calcGrowth(currentStats.completed, prevStats.completed),
       completionRateDiff: currentStats.completionRate - prevStats.completionRate,
-      overdueGrowth: calcGrowth(currentStats.overdue, prevStats.overdue),
+      overdueGrowth: calcGrowth(currentStats.missed, prevStats.missed),
     };
 
-    // 4. Department Performance Breakdown
+    // 3. Department Performance Breakdown
     const departments = ["SMM", "SEO", "Content", "Sales", "Creative"];
     const departmentBreakdown = departments.map((dept) => {
       const deptTasks = currentTasks.filter(
-        (t) => String(t.department || "").toLowerCase() === dept.toLowerCase()
+        (t) => normalizeText(t.department) === normalizeText(dept),
       );
-      const stats = summarizeTasks(deptTasks);
       return {
         department: dept,
-        ...stats,
+        ...summarizeTasksExact(deptTasks),
       };
     });
 
-    // 5. Daily Completion Trend (for Line Charts)
+    // 4. Daily Completion Trend
     const trendMap = {};
-    let cursor = new Date(start);
+    const cursor = new Date(start);
     while (cursor <= end) {
-      const dateStr = cursor.toISOString().split("T")[0];
+      const y = cursor.getFullYear();
+      const m = String(cursor.getMonth() + 1).padStart(2, "0");
+      const d = String(cursor.getDate()).padStart(2, "0");
+      const dateStr = `${y}-${m}-${d}`;
       trendMap[dateStr] = { date: dateStr, assigned: 0, completed: 0, overdue: 0 };
       cursor.setDate(cursor.getDate() + 1);
     }
 
     currentTasks.forEach((t) => {
-      const d = t.dueDate ? new Date(t.dueDate) : t.createdAt ? new Date(t.createdAt) : null;
-      if (d) {
-        const dateStr = d.toISOString().split("T")[0];
-        if (trendMap[dateStr]) {
-          trendMap[dateStr].assigned++;
-          if (t.status === "completed") {
-            trendMap[dateStr].completed++;
-          } else if (d < now) {
-            trendMap[dateStr].overdue++;
-          }
+      const d = parseTaskDate(t.dueDate || t.date || t.createdAt);
+      if (!d) return;
+      const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      if (trendMap[dateStr]) {
+        trendMap[dateStr].assigned++;
+        if (isTaskCompleted(t)) {
+          trendMap[dateStr].completed++;
+        } else if (isTaskMissed(t)) {
+          trendMap[dateStr].overdue++;
         }
       }
     });
 
     const dailyTrend = Object.values(trendMap);
 
-    // 6. Working days & Avg Productivity
+    // 5. Working days & Avg Productivity
     const workingDays = calculateWorkingDays(start, end);
-    const avgProductivity = currentStats.completed > 0 && activeEmployees > 0
-      ? (currentStats.completed / (activeEmployees * workingDays)).toFixed(1)
-      : "0.0";
+    const avgProductivity =
+      currentStats.completed > 0 && activeEmployees > 0
+        ? (currentStats.completed / (activeEmployees * workingDays)).toFixed(1)
+        : "0.0";
 
-    // 7. Links & Leads Marketing Summary for Period
-    const linkMatch = companyId && companyId !== "all" ? { companyId, isActive: true } : { isActive: true };
+    // 6. Links & Leads Marketing Summary
+    const linkMatch = companyFilter ? { companyId: companyFilter, isActive: true } : { isActive: true };
     const totalLinks = await TrackedLink.countDocuments(linkMatch);
     const activeLinkIds = (await TrackedLink.find(linkMatch).select("_id").lean()).map((l) => l._id);
     const totalClicks = await LinkClick.countDocuments({
@@ -191,10 +187,8 @@ export async function getBiOverview(req, res) {
       createdAt: { $gte: start, $lte: end },
     });
 
-    const leadMatch = {
-      createdAt: { $gte: start, $lte: end },
-    };
-    if (companyId && companyId !== "all") leadMatch.companyId = companyId;
+    const leadMatch = { createdAt: { $gte: start, $lte: end } };
+    if (companyFilter) leadMatch.companyId = companyFilter;
 
     const totalLeads = await Lead.countDocuments(leadMatch);
     const convertedLeads = await Lead.countDocuments({ ...leadMatch, status: "converted" });
@@ -259,34 +253,32 @@ export async function getBiProductivity(req, res) {
       userMatch.department = { $in: [new RegExp(`^${department}$`, "i")] };
     }
 
-    const users = await User.find(userMatch).select("name email role department isBlocked assignedCompanies").lean();
-    const now = new Date();
+    const users = await User.find(userMatch)
+      .select("name email role department isBlocked assignedCompanies")
+      .lean();
 
-    const taskMatch = {
-      $or: [
-        { dueDate: { $gte: start, $lte: end } },
-        { createdAt: { $gte: start, $lte: end } },
-      ],
-    };
-    if (companyId && companyId !== "all") {
-      taskMatch.companyId = companyId;
-    }
+    const taskMatch = {};
+    const companyFilter = await buildCompanyFilter(companyId);
+    if (companyFilter) taskMatch.companyId = companyFilter;
     if (department && department !== "all") {
       taskMatch.department = new RegExp(`^${department}$`, "i");
     }
 
-    const allTasks = await Task.find(taskMatch).lean();
-    const allTargets = await EmployeeTarget.find({}).lean();
+    const allTasks = await Task.find(buildTaskPeriodQuery(taskMatch, start, end)).lean();
+
+    const targetMatch = {};
+    if (companyFilter) targetMatch.companyId = companyFilter;
+    if (department && department !== "all") {
+      targetMatch.targetType = new RegExp(`^${department}$`, "i");
+    }
+    const allTargets = await EmployeeTarget.find(targetMatch).lean();
     const workingDays = calculateWorkingDays(start, end);
 
     const userMetrics = users.map((user) => {
       const userIdStr = user._id.toString();
-      const userEmailNorm = (user.email || "").toLowerCase().trim();
+      const userEmailNorm = normalizeText(user.email);
 
-      let assignedCount = 0;
-      let completedCount = 0;
-      let overdueCount = 0;
-      let pendingCount = 0;
+      let myTasks = [];
       let dailyCount = 0;
       let weeklyCount = 0;
       let monthlyCount = 0;
@@ -294,74 +286,71 @@ export async function getBiProductivity(req, res) {
       let delayedCount = 0;
 
       if (user.role === "employee") {
-        const myTasks = allTasks.filter(
-          (t) => t.employeeId === userIdStr || (t.assignedTo && t.assignedTo.toLowerCase().trim() === userEmailNorm)
+        myTasks = allTasks.filter(
+          (t) =>
+            normalizeText(t.employeeId) === normalizeText(userIdStr) ||
+            normalizeText(t.assignedTo) === userEmailNorm,
         );
-
-        assignedCount = myTasks.length;
         myTasks.forEach((t) => {
           if (t.frequency === "Daily") dailyCount++;
           if (t.frequency === "Weekly") weeklyCount++;
           if (t.frequency === "Monthly") monthlyCount++;
-
-          const isDone = t.status === "completed" || (t.targetQuantity > 0 && t.completedQuantity >= t.targetQuantity);
-          if (isDone) {
-            completedCount++;
-            const due = t.dueDate ? new Date(t.dueDate) : null;
-            const updated = t.updatedAt ? new Date(t.updatedAt) : null;
-            if (due && updated && updated > due) {
-              delayedCount++;
-            } else {
-              onTimeCount++;
-            }
-          } else {
-            const due = t.dueDate ? new Date(t.dueDate) : null;
-            if (due && due < now) {
-              overdueCount++;
-            } else {
-              pendingCount++;
-            }
+          if (isTaskCompleted(t)) {
+            const due = parseTaskDate(t.dueDate || t.date);
+            const updated = parseTaskDate(t.updatedAt);
+            if (due && updated && updated > due) delayedCount++;
+            else onTimeCount++;
           }
         });
       } else {
+        // Interns: collect tasks where intern has a delegated subtask
         allTasks.forEach((t) => {
-          (t.subTasks || []).forEach((st) => {
-            if (st.assignedToInternId === userIdStr) {
-              assignedCount++;
-              const isDone = st.status === "completed" || (st.targetQuantity > 0 && st.completedQuantity >= st.targetQuantity);
-              if (isDone) {
-                completedCount++;
-                onTimeCount++;
-              } else {
-                const due = t.dueDate ? new Date(t.dueDate) : null;
-                if (due && due < now) {
-                  overdueCount++;
-                } else {
-                  pendingCount++;
-                }
-              }
-            }
-          });
+          const mySub = (t.subTasks || []).find(
+            (st) => normalizeText(st.assignedToInternId) === normalizeText(userIdStr),
+          );
+          if (mySub) {
+            myTasks.push({
+              ...t,
+              status: mySub.status,
+              targetQuantity: mySub.targetQuantity || t.targetQuantity,
+              completedQuantity: mySub.completedQuantity || 0,
+            });
+            if (t.frequency === "Daily") dailyCount++;
+            if (t.frequency === "Weekly") weeklyCount++;
+            if (t.frequency === "Monthly") monthlyCount++;
+            if (isTaskCompleted(t, userIdStr)) onTimeCount++;
+          }
         });
       }
 
-      const userTargets = allTargets.filter((tg) => tg.employeeId?.toString() === userIdStr);
+      const taskStats = summarizeTasksExact(myTasks, new Date(), user.role === "intern" ? userIdStr : null);
+
+      const userTargets = allTargets.filter(
+        (tg) => tg.employeeId?.toString() === userIdStr,
+      );
       let targetGoal = 0;
       let achievedTarget = 0;
 
       userTargets.forEach((tg) => {
-        const goal = tg.monthlyTarget || (tg.targetGoal ? parseInt(tg.targetGoal, 10) * (tg.frequency === "Daily" ? workingDays : 1) : 0);
+        const goal =
+          tg.monthlyTarget ||
+          (tg.targetGoal
+            ? parseInt(tg.targetGoal, 10) * (tg.frequency === "Daily" ? workingDays : 1)
+            : 0);
         targetGoal += goal;
         achievedTarget += tg.currentValue || 0;
       });
 
-      const completionRate = assignedCount > 0 ? Math.round((completedCount / assignedCount) * 100) : 0;
-      const targetAchievementRate = targetGoal > 0 ? Math.min(Math.round((achievedTarget / targetGoal) * 100), 100) : completionRate;
+      const targetAchievementRate =
+        targetGoal > 0
+          ? Math.min(Math.round((achievedTarget / targetGoal) * 100), 100)
+          : taskStats.completionRate;
 
-      const onTimeRate = completedCount > 0 ? (onTimeCount / completedCount) * 100 : 0;
+      const onTimeRate =
+        taskStats.completed > 0 ? (onTimeCount / taskStats.completed) * 100 : 0;
       const performanceScore = Math.min(
-        Math.round(completionRate * 0.6 + targetAchievementRate * 0.3 + onTimeRate * 0.1),
-        100
+        Math.round(taskStats.completionRate * 0.6 + targetAchievementRate * 0.3 + onTimeRate * 0.1),
+        100,
       );
 
       let efficiencyRating = "Medium";
@@ -375,10 +364,12 @@ export async function getBiProductivity(req, res) {
         role: user.role,
         department: user.department || [],
         isBlocked: user.isBlocked,
-        assignedTasks: assignedCount,
-        completedTasks: completedCount,
-        pendingTasks: pendingCount,
-        overdueTasks: overdueCount,
+        assignedTasks: taskStats.total,
+        completedTasks: taskStats.completed,
+        todayTasks: taskStats.today,
+        upcomingTasks: taskStats.upcoming,
+        pendingTasks: taskStats.pending,
+        overdueTasks: taskStats.missed,
         frequencyBreakdown: {
           daily: dailyCount,
           weekly: weeklyCount,
@@ -386,7 +377,7 @@ export async function getBiProductivity(req, res) {
         },
         onTimeCount,
         delayedCount,
-        completionRate,
+        completionRate: taskStats.completionRate,
         targetGoal,
         achievedTarget,
         targetAchievementRate,
@@ -395,8 +386,12 @@ export async function getBiProductivity(req, res) {
       };
     });
 
-    const leaderboard = [...userMetrics].sort((a, b) => b.performanceScore - a.performanceScore);
-    const underperforming = userMetrics.filter((u) => u.performanceScore < 55 || u.overdueTasks > 5);
+    const leaderboard = [...userMetrics].sort(
+      (a, b) => b.performanceScore - a.performanceScore,
+    );
+    const underperforming = userMetrics.filter(
+      (u) => u.performanceScore < 55 || u.overdueTasks > 5,
+    );
 
     res.json({
       success: true,
@@ -417,37 +412,37 @@ export async function getBiProductivity(req, res) {
 export async function getBiSuggestions(req, res) {
   try {
     const { start, end } = parseDateRange(req.query);
-    const allTasks = await Task.find({
-      $or: [{ dueDate: { $gte: start, $lte: end } }, { createdAt: { $gte: start, $lte: end } }],
-    }).lean();
+    const allTasks = await Task.find(buildTaskPeriodQuery({}, start, end)).lean();
 
     const suggestions = [];
-    const now = new Date();
-    const overdueTasks = allTasks.filter((t) => t.status !== "completed" && t.dueDate && new Date(t.dueDate) < now);
-    if (overdueTasks.length > 5) {
-      const overdueByDept = {};
-      overdueTasks.forEach((t) => {
+    const missedTasks = allTasks.filter((t) => isTaskMissed(t));
+    if (missedTasks.length > 5) {
+      const missedByDept = {};
+      missedTasks.forEach((t) => {
         const d = t.department || "Other";
-        overdueByDept[d] = (overdueByDept[d] || 0) + 1;
+        missedByDept[d] = (missedByDept[d] || 0) + 1;
       });
-      const topOverdueDept = Object.entries(overdueByDept).sort((a, b) => b[1] - a[1])[0];
+      const topMissedDept = Object.entries(missedByDept).sort((a, b) => b[1] - a[1])[0];
 
       suggestions.push({
         id: "overdue_warning",
         category: "Productivity",
         severity: "warning",
-        title: `${overdueTasks.length} Tasks Currently Overdue`,
-        description: `The ${topOverdueDept ? topOverdueDept[0] : ""} department has the highest volume of delayed tasks (${topOverdueDept ? topOverdueDept[1] : 0} overdue).`,
-        recommendation: "Re-evaluate daily workload allocation and reassign pending items to active interns to prevent end-of-month backlogs.",
+        title: `${missedTasks.length} Tasks Currently Missed`,
+        description: `The ${topMissedDept ? topMissedDept[0] : ""} department has the highest volume of missed expiring tasks (${topMissedDept ? topMissedDept[1] : 0} missed).`,
+        recommendation:
+          "Re-evaluate daily workload allocation and delegate routine items to active interns to prevent backlogs.",
       });
     }
 
     const departments = ["SMM", "SEO", "Content", "Sales", "Creative"];
-    const deptRates = departments.map((d) => {
-      const tasks = allTasks.filter((t) => String(t.department || "").toLowerCase() === d.toLowerCase());
-      const done = tasks.filter((t) => t.status === "completed").length;
-      return { dept: d, rate: tasks.length > 0 ? Math.round((done / tasks.length) * 100) : 100, count: tasks.length };
-    }).filter((item) => item.count > 0);
+    const deptRates = departments
+      .map((d) => {
+        const tasks = allTasks.filter((t) => normalizeText(t.department) === normalizeText(d));
+        const stats = summarizeTasksExact(tasks);
+        return { dept: d, rate: stats.completionRate, count: stats.total };
+      })
+      .filter((item) => item.count > 0);
 
     const lowestDept = deptRates.sort((a, b) => a.rate - b.rate)[0];
     if (lowestDept && lowestDept.rate < 60) {
@@ -456,12 +451,12 @@ export async function getBiSuggestions(req, res) {
         category: "Department Performance",
         severity: "urgent",
         title: `${lowestDept.dept} Completion Rate Below Target (${lowestDept.rate}%)`,
-        description: `Only ${lowestDept.rate}% of tasks in ${lowestDept.dept} have been completed in the current period.`,
-        recommendation: `Conduct a mid-month alignment meeting with the ${lowestDept.dept} team lead to identify blockers and establish daily checkpoints.`,
+        description: `Only ${lowestDept.rate}% of tasks in ${lowestDept.dept} have been completed in the selected period.`,
+        recommendation: `Conduct an alignment review with the ${lowestDept.dept} team lead to clear blockers and set daily checkpoints.`,
       });
     }
 
-    const totalDone = allTasks.filter((t) => t.status === "completed").length;
+    const totalDone = allTasks.filter((t) => isTaskCompleted(t)).length;
     if (totalDone > 10) {
       suggestions.push({
         id: "positive_momentum",
@@ -469,7 +464,8 @@ export async function getBiSuggestions(req, res) {
         severity: "info",
         title: "Solid Task Execution Velocity",
         description: `${totalDone} deliverables completed successfully across all brands in the selected timeframe.`,
-        recommendation: "Maintain automated splitting workflows to ensure interns continue executing routine deliverables smoothly.",
+        recommendation:
+          "Maintain automated splitting workflows to ensure interns continue executing routine deliverables smoothly.",
       });
     }
 
@@ -486,46 +482,37 @@ export async function getBiSuggestions(req, res) {
   }
 }
 
-// 4. Phase 3: SEO & SMM Unified Marketing Analytics
+// 4. Unified SEO, SMM & Brand-Wise Paid Ads Marketing Analytics (Real Data Only — NO fake estimates!)
 export async function getBiMarketing(req, res) {
   try {
     const { start, end } = parseDateRange(req.query);
     const { companyId } = req.query;
 
-    const companyFilter = companyId && companyId !== "all" ? companyId : null;
+    const isSpecificBrand = Boolean(companyId && companyId !== "all");
+    const companyFilter = await buildCompanyFilter(companyId);
 
-    // A. Query Task Deliverables in Period for SMM & SEO
-    const taskQuery = {
-      $or: [{ dueDate: { $gte: start, $lte: end } }, { createdAt: { $gte: start, $lte: end } }],
-    };
-    if (companyFilter) taskQuery.companyId = companyFilter;
+    // A. Real Task Deliverables in Period for SMM & SEO
+    const taskMatch = {};
+    if (companyFilter) taskMatch.companyId = companyFilter;
+    const tasks = await Task.find(buildTaskPeriodQuery(taskMatch, start, end)).lean();
+    const seoTasks = tasks.filter((t) => normalizeText(t.department) === "seo");
+    const smmTasks = tasks.filter((t) => normalizeText(t.department) === "smm");
 
-    const tasks = await Task.find(taskQuery).lean();
-    const seoTasks = tasks.filter((t) => String(t.department || "").toLowerCase() === "seo");
-    const smmTasks = tasks.filter((t) => String(t.department || "").toLowerCase() === "smm");
+    const seoDeliverablesCompleted = seoTasks.filter((t) => isTaskCompleted(t)).length;
+    const smmDeliverablesCompleted = smmTasks.filter((t) => isTaskCompleted(t)).length;
 
-    const seoDeliverablesCompleted = seoTasks.filter((t) => t.status === "completed").length;
-    const smmDeliverablesCompleted = smmTasks.filter((t) => t.status === "completed").length;
+    // B. Connected Accounts (strictly scoped by brand when a brand is selected)
+    const acctQuery = companyFilter ? { companyId: companyFilter } : {};
+    const [googleAccount, gaProperty, instagramAccount, youtubeAccount, adConfigs] =
+      await Promise.all([
+        GoogleAccount.findOne(acctQuery).lean(),
+        GaProperty.findOne(acctQuery).lean(),
+        InstagramAccount.findOne(acctQuery).lean(),
+        YoutubeAccount.findOne(acctQuery).lean(),
+        BrandAdConfig.find(isSpecificBrand ? { companyId } : {}).lean(),
+      ]);
 
-    // B. Check Connected Accounts
-    let googleAccount = null;
-    let gaProperty = null;
-    let instagramAccount = null;
-    let youtubeAccount = null;
-
-    if (companyFilter) {
-      googleAccount = await GoogleAccount.findOne({ companyId: companyFilter }).lean();
-      gaProperty = await GaProperty.findOne({ companyId: companyFilter }).lean();
-      instagramAccount = await InstagramAccount.findOne({ companyId: companyFilter }).lean();
-      youtubeAccount = await YoutubeAccount.findOne({ companyId: companyFilter }).lean();
-    } else {
-      googleAccount = await GoogleAccount.findOne({}).lean();
-      gaProperty = await GaProperty.findOne({}).lean();
-      instagramAccount = await InstagramAccount.findOne({}).lean();
-      youtubeAccount = await YoutubeAccount.findOne({}).lean();
-    }
-
-    // C. Aggregate Instagram Insights & Posts if connected
+    // C. Real Instagram Insights & Posts (no fake multipliers)
     let igReach = 0;
     let igImpressions = 0;
     let igLikes = 0;
@@ -557,7 +544,7 @@ export async function getBiMarketing(req, res) {
       });
     }
 
-    // D. Aggregate YouTube Insights if connected
+    // D. Real YouTube Insights
     let ytViews = 0;
     let ytSubs = 0;
     let ytWatchTime = 0;
@@ -575,7 +562,61 @@ export async function getBiMarketing(req, res) {
       });
     }
 
-    // E. Link & Lead Cross-Channel Attribution
+    // E. Brand-Wise Meta Ads & Google Ads (real synced snapshots only)
+    const aggregateAds = (platformKey, snapshotKey) => {
+      const configuredDocs = adConfigs.filter(
+        (c) =>
+          c[platformKey]?.enabled &&
+          (c[platformKey]?.adAccountId || c[platformKey]?.customerId),
+      );
+      let spend = 0;
+      let impressions = 0;
+      let clicks = 0;
+      let conversions = 0;
+      let reach = 0;
+      let lastSyncedAt = null;
+      const campaigns = [];
+
+      configuredDocs.forEach((c) => {
+        const snap = c[snapshotKey];
+        if (!snap || !snap.syncedAt) return;
+        spend += snap.spend || 0;
+        impressions += snap.impressions || 0;
+        clicks += snap.clicks || 0;
+        conversions += snap.conversions || 0;
+        reach += snap.reach || 0;
+        if (!lastSyncedAt || new Date(snap.syncedAt) > new Date(lastSyncedAt)) {
+          lastSyncedAt = snap.syncedAt;
+        }
+        (snap.campaigns || []).forEach((camp) => {
+          campaigns.push({ companyId: c.companyId, ...camp });
+        });
+      });
+
+      const ctr = impressions > 0 ? +((clicks / impressions) * 100).toFixed(2) : 0;
+      const cpc = clicks > 0 ? +(spend / clicks).toFixed(2) : 0;
+      const costPerConversion = conversions > 0 ? +(spend / conversions).toFixed(2) : 0;
+
+      return {
+        configured: configuredDocs.length > 0,
+        configuredBrandsCount: configuredDocs.length,
+        spend: +spend.toFixed(2),
+        impressions,
+        clicks,
+        reach,
+        ctr,
+        cpc,
+        conversions: +conversions.toFixed(2),
+        costPerConversion,
+        lastSyncedAt,
+        campaigns: campaigns.slice(0, 20),
+      };
+    };
+
+    const metaAdsSummary = aggregateAds("metaAds", "metaAdsSnapshot");
+    const googleAdsSummary = aggregateAds("googleAds", "googleAdsSnapshot");
+
+    // F. Real Tracked Links & Leads Attribution
     const linkMatch = companyFilter ? { companyId: companyFilter, isActive: true } : { isActive: true };
     const links = await TrackedLink.find(linkMatch).lean();
     const linkIds = links.map((l) => l._id);
@@ -589,18 +630,35 @@ export async function getBiMarketing(req, res) {
     if (companyFilter) leadMatch.companyId = companyFilter;
     const leads = await Lead.find(leadMatch).lean();
 
-    // Channel Performance Matrix
-    const channels = ["Instagram", "YouTube", "Facebook", "WhatsApp", "Website", "SEO"];
+    const channels = [
+      "Instagram",
+      "YouTube",
+      "Facebook",
+      "Meta Ads",
+      "Google Ads",
+      "WhatsApp",
+      "Website",
+      "SEO",
+    ];
     const channelMatrix = channels.map((ch) => {
       const chKey = ch.toLowerCase();
-      const chClicks = clicks.filter((c) => (c.platform || "").toLowerCase() === chKey).length;
-      const chLeads = leads.filter((l) => (l.source || "").toLowerCase() === chKey).length;
-      const chConverted = leads.filter((l) => (l.source || "").toLowerCase() === chKey && l.status === "converted").length;
+      const chClicks =
+        ch === "Meta Ads"
+          ? metaAdsSummary.clicks
+          : ch === "Google Ads"
+            ? googleAdsSummary.clicks
+            : clicks.filter((c) => normalizeText(c.platform) === chKey).length;
+      const chLeads = leads.filter((l) => normalizeText(l.source) === chKey).length;
+      const chConverted = leads.filter(
+        (l) => normalizeText(l.source) === chKey && l.status === "converted",
+      ).length;
       const conversionRate = chLeads > 0 ? Math.round((chConverted / chLeads) * 100) : 0;
 
       let reachOrOutput = 0;
-      if (ch === "Instagram") reachOrOutput = igReach || smmDeliverablesCompleted;
+      if (ch === "Instagram") reachOrOutput = igReach;
       else if (ch === "YouTube") reachOrOutput = ytViews;
+      else if (ch === "Meta Ads") reachOrOutput = metaAdsSummary.impressions;
+      else if (ch === "Google Ads") reachOrOutput = googleAdsSummary.impressions;
       else if (ch === "SEO") reachOrOutput = seoDeliverablesCompleted;
 
       return {
@@ -619,25 +677,22 @@ export async function getBiMarketing(req, res) {
         seo: {
           googleConnected: Boolean(googleAccount),
           propertyConfigured: Boolean(gaProperty),
-          propertyName: gaProperty?.propertyName || "Google Analytics",
+          propertyName: gaProperty?.propertyName || null,
           seoTasksAssigned: seoTasks.length,
           seoDeliverablesCompleted,
-          organicVisitorsEstimate: seoDeliverablesCompleted * 45 + clicks.filter((c) => c.platform === "website").length,
-          websiteImpressionsEstimate: seoDeliverablesCompleted * 350,
-          avgSearchPosition: "14.2",
-          organicCtr: "3.8%",
+          websiteClicks: clicks.filter((c) => normalizeText(c.platform) === "website").length,
         },
         smm: {
           instagramConnected: Boolean(instagramAccount),
           youtubeConnected: Boolean(youtubeAccount),
           smmTasksAssigned: smmTasks.length,
           smmDeliverablesCompleted,
-          totalReach: igReach || (smmDeliverablesCompleted * 180),
-          totalImpressions: igImpressions || (smmDeliverablesCompleted * 420),
-          totalEngagement: (igLikes + igComments) || (smmDeliverablesCompleted * 24),
+          totalReach: igReach,
+          totalImpressions: igImpressions,
+          totalEngagement: igLikes + igComments,
           instagram: {
-            postsPublished: igPostsCount || Math.round(smmDeliverablesCompleted * 0.6),
-            reelsPublished: igReelsCount || Math.round(smmDeliverablesCompleted * 0.4),
+            postsPublished: igPostsCount,
+            reelsPublished: igReelsCount,
             likes: igLikes,
             comments: igComments,
             reach: igReach,
@@ -647,6 +702,10 @@ export async function getBiMarketing(req, res) {
             subscribersGained: ytSubs,
             watchTimeHours: ytWatchTime,
           },
+        },
+        ads: {
+          metaAds: metaAdsSummary,
+          googleAds: googleAdsSummary,
         },
         channelMatrix,
       },

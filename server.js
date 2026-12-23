@@ -15,6 +15,7 @@ import holidayRoutes from './routes/holidayRoutes.js';
 import biRoutes from './routes/biRoutes.js';
 import linkTrackingRoutes from './routes/linkTrackingRoutes.js';
 import leadRoutes from './routes/leadRoutes.js';
+import brandAdsRoutes from './routes/brandAdsRoutes.js';
 import { setupMonthlyTaskGenerator } from './jobs/monthlyTaskGenerator.js';
 
 dotenv.config();
@@ -39,6 +40,7 @@ app.use('/api/holidays', holidayRoutes);
 app.use('/api/bi', biRoutes);
 app.use('/api/links', linkTrackingRoutes);
 app.use('/api/leads', leadRoutes);
+app.use('/api/integrations/ads', brandAdsRoutes);
 app.get('/l/:code', (req, res) => res.redirect(302, `/api/links/r/${req.params.code}`));
 
 // Test Route
