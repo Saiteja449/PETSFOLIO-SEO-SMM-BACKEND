@@ -44,19 +44,28 @@ async function syncInstagramPostsForAccount(account) {
     );
   }
 
-  const igRes = await axios.get(
-    `https://graph.facebook.com/v21.0/${igId}/media`,
-    {
-      params: {
-        fields:
-          "id,caption,media_type,media_url,permalink,thumbnail_url,timestamp,like_count,comments_count",
-        limit: 25,
-        access_token: account.pageAccessToken,
-      },
+  // Paginate through Instagram Graph API media so all posts (up to 200) are synced, not just the first 25
+  const items = [];
+  let nextUrl = `https://graph.facebook.com/v21.0/${igId}/media`;
+  let nextParams = {
+    fields:
+      "id,caption,media_type,media_url,permalink,thumbnail_url,timestamp,like_count,comments_count",
+    limit: 50,
+    access_token: account.pageAccessToken,
+  };
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < 4 && items.length < 200) {
+    const igRes = await axios.get(nextUrl, {
+      params: pageCount === 0 ? nextParams : undefined,
       timeout: 15000,
-    },
-  );
-  const items = igRes.data?.data || [];
+    });
+    const batch = igRes.data?.data || [];
+    items.push(...batch);
+    nextUrl = igRes.data?.paging?.next || null;
+    pageCount += 1;
+  }
+
   const synced = [];
 
   for (const item of items) {
