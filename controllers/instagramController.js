@@ -5,6 +5,69 @@ import YoutubeAccount from "../models/YoutubeAccount.js";
 import axios from "axios";
 import { notifyAdminsOfApiError } from '../utils/notificationHelper.js';
 
+// Helper: Fetch latest Instagram posts & engagement from Graph API and persist to InstagramPost
+async function syncInstagramPostsForAccount(account) {
+  if (!account || !account.instagramBusinessAccountId || !account.pageAccessToken) {
+    return [];
+  }
+  const igRes = await axios.get(
+    `https://graph.facebook.com/v25.0/${account.instagramBusinessAccountId}/media`,
+    {
+      params: {
+        fields:
+          "id,caption,media_type,media_url,permalink,thumbnail_url,timestamp,like_count,comments_count",
+        limit: 25,
+        access_token: account.pageAccessToken,
+      },
+      timeout: 15000,
+    },
+  );
+  const items = igRes.data?.data || [];
+  const synced = [];
+
+  for (const item of items) {
+    const mediaUrl =
+      item.media_type === "VIDEO"
+        ? item.thumbnail_url || item.media_url
+        : item.media_url;
+    const likes = item.like_count || 0;
+    const comments = item.comments_count || 0;
+    const timestamp = item.timestamp ? new Date(item.timestamp) : new Date();
+    const permalink = item.permalink || `https://instagram.com/p/${item.id}`;
+
+    await InstagramPost.findOneAndUpdate(
+      { accountId: account._id, postId: item.id },
+      {
+        $set: {
+          caption: item.caption || "",
+          mediaType: item.media_type || "IMAGE",
+          mediaUrl,
+          permalink,
+          timestamp,
+          likes,
+          comments,
+        },
+      },
+      { upsert: true, new: true },
+    );
+
+    synced.push({
+      id: item.id,
+      thumbnail: mediaUrl,
+      caption: item.caption || "No caption provided",
+      timestamp: item.timestamp,
+      permalink,
+      likes,
+      comments,
+      engagement: likes + comments,
+      views: 0,
+      type: item.media_type,
+    });
+  }
+
+  return synced;
+}
+
 // @desc    Connect Instagram Account from FB Login OAuth redirect
 // @route   POST /api/instagram/connect
 // @access  Public
@@ -46,7 +109,16 @@ export const connectInstagramAccount = async (req, res) => {
       });
     }
 
-    res.status(200).json({ success: true, data: account });
+    // Immediately pull latest posts & engagement on connect
+    let postsSynced = 0;
+    try {
+      const synced = await syncInstagramPostsForAccount(account);
+      postsSynced = synced.length;
+    } catch (syncErr) {
+      console.warn("Initial Instagram post sync failed:", syncErr.message);
+    }
+
+    res.status(200).json({ success: true, data: account, postsSynced });
   } catch (error) {
     console.error("Error connecting account:", error);
     res.status(500).json({ success: false, message: "Server error" });
@@ -96,10 +168,18 @@ export const disconnectInstagramAccount = async (req, res) => {
         .status(400)
         .json({ success: false, message: "Company ID is required" });
     }
+    const existing = await InstagramAccount.find({ companyId }).select("_id").lean();
+    const accountIds = existing.map((a) => a._id);
+    if (accountIds.length > 0) {
+      await Promise.all([
+        InstagramPost.deleteMany({ accountId: { $in: accountIds } }),
+        InstagramInsight.deleteMany({ accountId: { $in: accountIds } }),
+      ]);
+    }
     await InstagramAccount.deleteMany({ companyId });
     res
       .status(200)
-      .json({ success: true, message: "Instagram disconnected successfully" });
+      .json({ success: true, message: "Meta / Instagram disconnected successfully" });
   } catch (error) {
     console.error("Error disconnecting account:", error);
     res.status(500).json({ success: false, message: "Server error" });
@@ -189,48 +269,33 @@ export const getCompanyInstagramPosts = async (req, res) => {
 
     let postsData = [];
     try {
-      const igRes = await axios.get(
-        `https://graph.facebook.com/v25.0/${account.instagramBusinessAccountId}/media?fields=id,caption,media_type,media_url,permalink,thumbnail_url,timestamp,like_count,comments_count&limit=10&access_token=${account.pageAccessToken}`,
-      );
-      if (igRes.data && igRes.data.data) {
-        postsData = igRes.data.data.map((item) => ({
-          id: item.id,
-          thumbnail: item.media_type === "VIDEO" ? (item.thumbnail_url || item.media_url) : item.media_url,
-          caption: item.caption || "No caption provided",
-          timestamp: item.timestamp,
-          permalink: item.permalink || `https://instagram.com/p/${item.id}`,
-          likes: item.like_count || 0,
-          comments: item.comments_count || 0,
-          views: 0,
-          type: item.media_type,
-        }));
-      }
-      if (postsData.length === 0) {
-        throw new Error("Empty feed");
-      }
+      postsData = await syncInstagramPostsForAccount(account);
     } catch (err) {
       console.warn("Instagram Graph API error fetching media:", err.message);
-      await notifyAdminsOfApiError('Instagram API', err.message, companyId);
-      // Fallback mock data
-      postsData = [
-        {
-          id: "ig_mock_1",
-          thumbnail: "https://images.unsplash.com/photo-1611162617474-5b21e879e113?q=80&w=200&auto=format&fit=crop",
-          caption: "Exciting news! We are launching our new Instagram Page content next week. #launch #branding",
-          timestamp: new Date().toISOString(),
-          permalink: "https://instagram.com",
-          likes: 245,
-          comments: 32,
-          views: 1200,
-          type: "IMAGE",
-        }
-      ];
+      await notifyAdminsOfApiError("Instagram API", err.message, companyId);
+      // Fall back to last synced real posts from MongoDB (no fake mock data)
+      const cached = await InstagramPost.find({ accountId: account._id })
+        .sort({ timestamp: -1 })
+        .limit(25)
+        .lean();
+      postsData = cached.map((item) => ({
+        id: item.postId,
+        thumbnail: item.mediaUrl,
+        caption: item.caption || "No caption provided",
+        timestamp: item.timestamp,
+        permalink: item.permalink || `https://instagram.com/p/${item.postId}`,
+        likes: item.likes || 0,
+        comments: item.comments || 0,
+        engagement: (item.likes || 0) + (item.comments || 0),
+        views: 0,
+        type: item.mediaType,
+      }));
     }
 
     res.status(200).json({ success: true, data: postsData });
   } catch (error) {
     console.error("Error fetching Instagram posts:", error.message);
-    await notifyAdminsOfApiError('Instagram API', error.message, req.params.companyId);
+    await notifyAdminsOfApiError("Instagram API", error.message, req.params.companyId);
     res.status(500).json({ success: false, message: "Server error" });
   }
 };
