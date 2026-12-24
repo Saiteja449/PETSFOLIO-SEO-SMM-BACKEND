@@ -94,7 +94,7 @@ export const runMonthlyTaskGeneration = async (referenceDate = new Date()) => {
 
   const rawActiveTargets = await EmployeeTarget.find({
     endDate: { $gte: prevMonthStart },
-    status: 'In Progress',
+    status: { $in: ['In Progress', 'Completed'] },
     isLegacyInternData: { $ne: true },
   }).lean();
 
