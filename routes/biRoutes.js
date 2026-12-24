@@ -3,11 +3,22 @@ import axios from "axios";
 import User from "../models/User.js";
 import Company from "../models/Company.js";
 import Task from "../models/Task.js";
+import TaskTemplate from "../models/TaskTemplate.js";
+import Notification from "../models/Notification.js";
 import EmployeeTarget from "../models/EmployeeTarget.js";
 import Lead from "../models/Lead.js";
 import TrackedLink from "../models/TrackedLink.js";
 import LinkClick from "../models/LinkClick.js";
 import BrandAdConfig from "../models/BrandAdConfig.js";
+import Holiday from "../models/Holiday.js";
+import InstagramAccount from "../models/InstagramAccount.js";
+import InstagramPost from "../models/InstagramPost.js";
+import InstagramInsight from "../models/InstagramInsight.js";
+import YoutubeAccount from "../models/YoutubeAccount.js";
+import YoutubeInsight from "../models/YoutubeInsight.js";
+import GaProperty from "../models/GaProperty.js";
+import GoogleAccount from "../models/GoogleAccount.js";
+import TrackedVideo from "../models/TrackedVideo.js";
 import BIChatSession from "../models/BIChatSession.js";
 import { protect } from "../middleware/authMiddleware.js";
 import {
@@ -569,10 +580,1509 @@ async function executeQueryDatabase(params) {
   }
 }
 
+// Tool 6: Ranked Staff Performance (employees or interns in a single accurate call)
+async function executeGetStaffPerformance(params = {}) {
+  try {
+    const now = new Date();
+    const defaultStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const defaultEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const period = params.period || "this-month";
+
+    let start = params.startDate ? parseTaskDate(params.startDate) : defaultStart;
+    let end = params.endDate ? parseTaskDate(params.endDate) : defaultEnd;
+
+    if (period === "all-time" && !params.startDate && !params.endDate) {
+      start = null;
+      end = null;
+    } else if (period === "last-month") {
+      start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      end = new Date(now.getFullYear(), now.getMonth(), 0);
+    }
+
+    const userFilter = { isBlocked: { $ne: true } };
+    if (params.role && params.role !== "all") {
+      userFilter.role = params.role.toLowerCase();
+    } else {
+      userFilter.role = { $in: ["employee", "intern"] };
+    }
+    if (params.department && params.department !== "all") {
+      userFilter.department = { $in: [new RegExp(`^${escapeRegex(params.department)}$`, "i")] };
+    }
+
+    const users = await User.find(userFilter)
+      .select("name email role department")
+      .lean();
+
+    const taskFilter = { isArchived: { $ne: true } };
+    if (start && end) {
+      start.setHours(0, 0, 0, 0);
+      end.setHours(23, 59, 59, 999);
+      taskFilter.dueDate = { $gte: start, $lte: end };
+    }
+    if (params.department && params.department !== "all") {
+      taskFilter.department = new RegExp(`^${escapeRegex(params.department)}$`, "i");
+    }
+
+    const tasks = await Task.find(taskFilter).lean();
+
+    const rankings = users
+      .map((u) => {
+        const uid = String(u._id);
+        const uEmail = normalizeText(u.email);
+        const uTasks = tasks.filter((t) => {
+          if (String(t.employeeId) === uid) return true;
+          if (uEmail && normalizeText(t.assignedTo) === uEmail) return true;
+          if (Array.isArray(t.subTasks)) {
+            return t.subTasks.some((st) => String(st.assignedToInternId) === uid);
+          }
+          return false;
+        });
+        const stats = summarizeTasksExact(
+          uTasks,
+          now,
+          u.role === "intern" ? uid : null,
+        );
+        return {
+          name: u.name,
+          role: u.role,
+          departments: u.department || [],
+          ...stats,
+        };
+      })
+      .sort((a, b) => {
+        if (b.completionRate !== a.completionRate) return b.completionRate - a.completionRate;
+        if (b.completed !== a.completed) return b.completed - a.completed;
+        return b.total - a.total;
+      });
+
+    return {
+      dateRange:
+        start && end
+          ? `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`
+          : "All Time",
+      totalStaff: rankings.length,
+      rankings,
+    };
+  } catch (err) {
+    console.error("Error in executeGetStaffPerformance:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 7: Social Media Engagement (Instagram posts/likes/comments + YouTube + GA4 status)
+async function executeGetSocialEngagement(params = {}) {
+  try {
+    const now = new Date();
+    const start = params.startDate
+      ? parseTaskDate(params.startDate)
+      : new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = params.endDate
+      ? parseTaskDate(params.endDate)
+      : new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const compQuery = { active: { $ne: false } };
+    if (params.companyName && params.companyName !== "all") {
+      const rx = new RegExp(escapeRegex(params.companyName), "i");
+      compQuery.$or = [{ name: rx }, { id: rx }];
+    }
+    const companies = await Company.find(compQuery).lean();
+    if (companies.length === 0) {
+      return { error: `No active brand found matching '${params.companyName}'.` };
+    }
+
+    const [igAccounts, ytAccounts, gaProperties] = await Promise.all([
+      InstagramAccount.find({}).lean(),
+      YoutubeAccount.find({}).lean(),
+      GaProperty.find({}).lean(),
+    ]);
+
+    const igIds = igAccounts.map((a) => a._id);
+    const ytIds = ytAccounts.map((a) => a._id);
+
+    const [igPosts, igInsights, ytInsights] = await Promise.all([
+      igIds.length
+        ? InstagramPost.find({ accountId: { $in: igIds }, timestamp: { $gte: start, $lte: end } }).lean()
+        : [],
+      igIds.length
+        ? InstagramInsight.find({ accountId: { $in: igIds }, date: { $gte: start, $lte: end } }).lean()
+        : [],
+      ytIds.length
+        ? YoutubeInsight.find({ accountId: { $in: ytIds }, date: { $gte: start, $lte: end } }).lean()
+        : [],
+    ]);
+
+    const brands = companies.map((comp) => {
+      const keys = new Set(
+        [comp.id, comp._id?.toString(), comp.name].filter(Boolean).map(normalizeText),
+      );
+      const match = (d) => keys.has(normalizeText(d?.companyId));
+      const igAcct = igAccounts.find(match);
+      const ytAcct = ytAccounts.find(match);
+      const ga = gaProperties.find(match);
+
+      const bPosts = igAcct ? igPosts.filter((p) => String(p.accountId) === String(igAcct._id)) : [];
+      const bIgIns = igAcct ? igInsights.filter((i) => String(i.accountId) === String(igAcct._id)) : [];
+      const bYtIns = ytAcct ? ytInsights.filter((i) => String(i.accountId) === String(ytAcct._id)) : [];
+
+      const likes = bPosts.reduce((s, p) => s + (p.likes || 0), 0);
+      const comments = bPosts.reduce((s, p) => s + (p.comments || 0), 0);
+      const reach = bIgIns.reduce((s, i) => s + (i.reach || 0), 0);
+      const ytViews = bYtIns.reduce((s, i) => s + (i.views || 0), 0);
+      const ytSubs = bYtIns.reduce((s, i) => s + (i.subscribersGained || 0), 0);
+
+      const topPosts = [...bPosts]
+        .sort((a, b) => (b.likes || 0) + (b.comments || 0) - ((a.likes || 0) + (a.comments || 0)))
+        .slice(0, 3)
+        .map((p) => ({
+          type: p.mediaType || "IMAGE",
+          caption: (p.caption || "").slice(0, 80),
+          likes: p.likes || 0,
+          comments: p.comments || 0,
+          engagement: (p.likes || 0) + (p.comments || 0),
+          permalink: p.permalink || "",
+        }));
+
+      return {
+        brand: comp.name,
+        ga4Configured: Boolean(ga),
+        ga4PropertyName: ga?.propertyName || null,
+        instagramConnected: Boolean(igAcct),
+        instagram: {
+          posts: bPosts.length,
+          reels: bPosts.filter((p) => p.mediaType === "VIDEO").length,
+          likes,
+          comments,
+          totalEngagement: likes + comments,
+          reach,
+          engagementRate: reach > 0 ? +(((likes + comments) / reach) * 100).toFixed(2) : 0,
+          topPosts,
+        },
+        youtubeConnected: Boolean(ytAcct),
+        youtube: { views: ytViews, subscribersGained: ytSubs },
+      };
+    });
+
+    return {
+      dateRange: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      brands,
+    };
+  } catch (err) {
+    console.error("Error in executeGetSocialEngagement:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 8: Paid Ads Report (Meta Ads & Google Ads campaigns, spend, clicks, conversions, ROAS)
+async function executeGetPaidAdsReport(params = {}) {
+  try {
+    const compQuery = { active: { $ne: false } };
+    if (params.companyName && params.companyName !== "all") {
+      const rx = new RegExp(escapeRegex(params.companyName), "i");
+      compQuery.$or = [{ name: rx }, { id: rx }];
+    }
+    const [companies, configs] = await Promise.all([
+      Company.find(compQuery).lean(),
+      BrandAdConfig.find({}).lean(),
+    ]);
+
+    const brands = companies.map((comp) => {
+      const keys = new Set(
+        [comp.id, comp._id?.toString(), comp.name].filter(Boolean).map(normalizeText),
+      );
+      const cfg = configs.find((c) => keys.has(normalizeText(c.companyId)));
+      const metaSnap = cfg?.metaAdsSnapshot || {};
+      const googleSnap = cfg?.googleAdsSnapshot || {};
+
+      return {
+        brand: comp.name,
+        metaAds: {
+          configured: Boolean(cfg?.metaAds?.enabled && cfg?.metaAds?.adAccountId),
+          lastSyncStatus: cfg?.metaAds?.lastSyncStatus || "idle",
+          lastSyncedAt: cfg?.metaAds?.lastSyncedAt || null,
+          spend: metaSnap.spend || 0,
+          impressions: metaSnap.impressions || 0,
+          clicks: metaSnap.clicks || 0,
+          ctr: metaSnap.ctr || 0,
+          cpc: metaSnap.cpc || 0,
+          conversions: metaSnap.conversions || 0,
+          costPerConversion: metaSnap.costPerConversion || 0,
+          roas: metaSnap.roas || 0,
+          topCampaigns: (metaSnap.campaigns || [])
+            .sort((a, b) => (b.spend || 0) - (a.spend || 0))
+            .slice(0, 5)
+            .map((c) => ({
+              name: c.name,
+              status: c.status,
+              spend: c.spend || 0,
+              clicks: c.clicks || 0,
+              conversions: c.conversions || 0,
+              roas: c.roas || 0,
+            })),
+        },
+        googleAds: {
+          configured: Boolean(cfg?.googleAds?.enabled && cfg?.googleAds?.customerId),
+          lastSyncStatus: cfg?.googleAds?.lastSyncStatus || "idle",
+          lastSyncedAt: cfg?.googleAds?.lastSyncedAt || null,
+          spend: googleSnap.spend || 0,
+          impressions: googleSnap.impressions || 0,
+          clicks: googleSnap.clicks || 0,
+          conversions: googleSnap.conversions || 0,
+          roas: googleSnap.roas || 0,
+        },
+      };
+    });
+
+    return { totalBrands: brands.length, brands };
+  } catch (err) {
+    console.error("Error in executeGetPaidAdsReport:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 9: Automated Employee-to-Intern Delegations Summary
+async function executeGetDelegationsSummary(params = {}) {
+  try {
+    const query = { "delegations.0": { $exists: true } };
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) query.companyId = { $in: buildCompanyMatchValues(comp) };
+    }
+    if (params.employeeName) {
+      const user = await resolveUser(params.employeeName);
+      if (user) {
+        if (user.role === "intern") query["delegations.internId"] = String(user._id);
+        else query.employeeId = user._id;
+      }
+    }
+
+    const [targets, users] = await Promise.all([
+      EmployeeTarget.find(query)
+        .populate("employeeId", "name role")
+        .populate("templateId", "name department")
+        .lean(),
+      User.find({}).select("name role isBlocked").lean(),
+    ]);
+
+    const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+    const rules = targets.slice(0, 40).map((t) => ({
+      brand: t.companyId,
+      department: t.targetType,
+      target: t.templateId?.name || t.customName || t.targetType,
+      frequency: t.frequency,
+      status: t.status,
+      assignedBy: t.employeeId?.name || "Unknown",
+      targetGoal: t.targetGoal,
+      delegations: (t.delegations || []).map((d) => {
+        const intern = userMap.get(String(d.internId));
+        return {
+          intern: intern?.name || "Unknown Intern",
+          isBlocked: Boolean(intern?.isBlocked),
+          targetQuantity: d.targetQuantity,
+        };
+      }),
+    }));
+
+    return {
+      totalDelegatedTargets: targets.length,
+      returned: rules.length,
+      hasMore: targets.length > rules.length,
+      rules,
+    };
+  } catch (err) {
+    console.error("Error in executeGetDelegationsSummary:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 10: Tracked Links & Lead Funnel Summary
+async function executeGetLinkAndLeadFunnel(params = {}) {
+  try {
+    const now = new Date();
+    const start = params.startDate
+      ? parseTaskDate(params.startDate)
+      : new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = params.endDate
+      ? parseTaskDate(params.endDate)
+      : new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const linkFilter = { isActive: true };
+    const leadFilter = { createdAt: { $gte: start, $lte: end } };
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) {
+        const matcher = { $in: buildCompanyMatchValues(comp) };
+        linkFilter.companyId = matcher;
+        leadFilter.companyId = matcher;
+      }
+    }
+
+    const [links, leads] = await Promise.all([
+      TrackedLink.find(linkFilter).lean(),
+      Lead.find(leadFilter).lean(),
+    ]);
+    const linkIds = links.map((l) => l._id);
+    const clicks = linkIds.length
+      ? await LinkClick.find({ linkId: { $in: linkIds }, createdAt: { $gte: start, $lte: end } }).lean()
+      : [];
+
+    const clicksByPlatform = {};
+    const clicksByLink = {};
+    clicks.forEach((c) => {
+      const plat = c.platform || "direct";
+      clicksByPlatform[plat] = (clicksByPlatform[plat] || 0) + 1;
+      const lid = String(c.linkId);
+      clicksByLink[lid] = (clicksByLink[lid] || 0) + 1;
+    });
+
+    const leadsByStage = {};
+    const leadsBySource = {};
+    let converted = 0;
+    let totalDealValue = 0;
+    leads.forEach((l) => {
+      const st = l.status || "new";
+      leadsByStage[st] = (leadsByStage[st] || 0) + 1;
+      const src = l.source || "unknown";
+      leadsBySource[src] = (leadsBySource[src] || 0) + 1;
+      if (st === "converted") {
+        converted += 1;
+        totalDealValue += Number(l.dealValue || 0);
+      }
+    });
+
+    const topLinks = links
+      .map((l) => ({
+        title: l.title,
+        platform: l.platform,
+        campaign: l.campaign,
+        clicks: clicksByLink[String(l._id)] || 0,
+      }))
+      .sort((a, b) => b.clicks - a.clicks)
+      .slice(0, 5);
+
+    return {
+      dateRange: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      links: {
+        totalActiveLinks: links.length,
+        totalClicks: clicks.length,
+        byPlatform: clicksByPlatform,
+        topLinks,
+      },
+      leads: {
+        total: leads.length,
+        converted,
+        conversionRate: leads.length > 0 ? Math.round((converted / leads.length) * 100) : 0,
+        totalDealValue,
+        byStage: leadsByStage,
+        bySource: leadsBySource,
+      },
+    };
+  } catch (err) {
+    console.error("Error in executeGetLinkAndLeadFunnel:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 11: Holidays & Working Days Schedule
+async function executeGetHolidaysAndSchedule(params = {}) {
+  try {
+    const now = new Date();
+    const year = Number(params.year) || now.getFullYear();
+    const month = params.month ? Number(params.month) - 1 : now.getMonth();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+    const holidays = await Holiday.find({}).lean();
+    const monthStart = new Date(year, month, 1, 0, 0, 0, 0);
+    const monthEnd = new Date(year, month + 1, 0, 23, 59, 59, 999);
+
+    const monthHolidays = holidays
+      .filter((h) => h.date && new Date(h.date) >= monthStart && new Date(h.date) <= monthEnd)
+      .map((h) => ({
+        name: h.name || h.title || "Holiday",
+        date: new Date(h.date).toISOString().split("T")[0],
+      }));
+    const holidaySet = new Set(monthHolidays.map((h) => h.date));
+
+    let workingDays = 0;
+    const sundays = [];
+    let secondSaturday = null;
+    for (let day = 1; day <= daysInMonth; day++) {
+      const d = new Date(year, month, day, 12, 0, 0);
+      const ymd = `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      if (d.getDay() === 0) {
+        sundays.push(ymd);
+        continue;
+      }
+      if (d.getDay() === 6 && day >= 8 && day <= 14) {
+        secondSaturday = ymd;
+        continue;
+      }
+      if (holidaySet.has(ymd)) continue;
+      workingDays += 1;
+    }
+
+    return {
+      month: `${year}-${String(month + 1).padStart(2, "0")}`,
+      totalDays: daysInMonth,
+      workingDays,
+      secondSaturday,
+      sundaysCount: sundays.length,
+      holidays: monthHolidays,
+    };
+  } catch (err) {
+    console.error("Error in executeGetHolidaysAndSchedule:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 12: People Directory (names & details grouped by role and active/blocked status)
+async function executeGetPeopleDirectory(params = {}) {
+  try {
+    const filter = {};
+    if (params.role && params.role !== "all") {
+      filter.role = params.role.toLowerCase();
+    }
+    if (params.status === "active") {
+      filter.isBlocked = { $ne: true };
+    } else if (params.status === "blocked") {
+      filter.isBlocked = true;
+    }
+    if (params.department && params.department !== "all") {
+      filter.department = { $in: [new RegExp(`^${escapeRegex(params.department)}$`, "i")] };
+    }
+
+    const users = await User.find(filter)
+      .select("name email role department assignedCompanies isBlocked blockedAt")
+      .sort({ role: 1, name: 1 })
+      .lean();
+
+    const formatPerson = (u) => ({
+      name: u.name,
+      email: u.email,
+      role: u.role || "employee",
+      status: u.isBlocked ? "blocked" : "active",
+      departments: u.department || [],
+      assignedBrands: u.assignedCompanies || [],
+      ...(u.isBlocked && u.blockedAt
+        ? { blockedAt: new Date(u.blockedAt).toISOString().split("T")[0] }
+        : {}),
+    });
+
+    const formatted = users.map(formatPerson);
+
+    return {
+      totalMatching: formatted.length,
+      activeEmployees: formatted.filter((u) => u.role === "employee" && u.status === "active"),
+      blockedEmployees: formatted.filter((u) => u.role === "employee" && u.status === "blocked"),
+      activeInterns: formatted.filter((u) => u.role === "intern" && u.status === "active"),
+      blockedInterns: formatted.filter((u) => u.role === "intern" && u.status === "blocked"),
+      managers: formatted.filter((u) => u.role === "manager"),
+    };
+  } catch (err) {
+    console.error("Error in executeGetPeopleDirectory:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 13: Missed & Pending Tasks Drill-Down (grouped cleanly by brand & employee)
+async function executeGetMissedAndPendingTasks(params = {}) {
+  try {
+    const now = new Date();
+    const defaultStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const defaultEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const start = params.startDate ? parseTaskDate(params.startDate) : defaultStart;
+    const end = params.endDate ? parseTaskDate(params.endDate) : defaultEnd;
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const filter = { isArchived: { $ne: true }, dueDate: { $gte: start, $lte: end } };
+    if (params.department && params.department !== "all") {
+      filter.department = new RegExp(`^${escapeRegex(params.department)}$`, "i");
+    }
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) filter.companyId = { $in: buildCompanyMatchValues(comp) };
+    }
+    if (params.employeeName) {
+      const user = await resolveUser(params.employeeName);
+      if (user) {
+        const uid = String(user._id);
+        filter.$or = [
+          { employeeId: uid },
+          { employeeId: user._id },
+          { assignedTo: new RegExp(`^${escapeRegex(user.email)}$`, "i") },
+          { "subTasks.assignedToInternId": uid },
+        ];
+      }
+    }
+
+    const [tasks, users] = await Promise.all([
+      Task.find(filter).select("title department companyId employeeId assignedTo dueDate status dailyExpiry frequency").lean(),
+      User.find({}).select("name email role").lean(),
+    ]);
+    const userById = new Map(users.map((u) => [String(u._id), u.name]));
+    const userByEmail = new Map(users.map((u) => [normalizeText(u.email), u.name]));
+
+    const missed = [];
+    const pending = [];
+    tasks.forEach((t) => {
+      if (isTaskCompleted(t)) return;
+      const item = {
+        title: t.title,
+        department: t.department,
+        brand: t.companyId,
+        employee: userById.get(String(t.employeeId)) || userByEmail.get(normalizeText(t.assignedTo)) || "Unassigned",
+        dueDate: t.dueDate ? new Date(t.dueDate).toISOString().split("T")[0] : "",
+        frequency: t.frequency || "Daily",
+        dailyExpiry: Boolean(t.dailyExpiry),
+      };
+      if (isTaskMissed(t, now)) missed.push(item);
+      else if (isTaskToday(t, now)) pending.push(item);
+    });
+
+    const mode = normalizeText(params.type) || "both";
+    return {
+      dateRange: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      missedCount: missed.length,
+      pendingCount: pending.length,
+      ...(mode === "missed" || mode === "both" ? { missedSample: missed.slice(0, 25) } : {}),
+      ...(mode === "pending" || mode === "both" ? { pendingSample: pending.slice(0, 25) } : {}),
+      note: "dailyExpiry=true past-due tasks are Missed; dailyExpiry=false incomplete tasks remain Pending.",
+    };
+  } catch (err) {
+    console.error("Error in executeGetMissedAndPendingTasks:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 14: Task Templates Catalog
+async function executeGetTaskTemplates(params = {}) {
+  try {
+    const filter = {};
+    if (params.department && params.department !== "all") {
+      filter.department = new RegExp(`^${escapeRegex(params.department)}$`, "i");
+    }
+    const templates = await TaskTemplate.find(filter).sort({ department: 1, name: 1 }).lean();
+    const byDepartment = {};
+    templates.forEach((t) => {
+      const dept = t.department || "Other";
+      if (!byDepartment[dept]) byDepartment[dept] = [];
+      byDepartment[dept].push({
+        name: t.name,
+        dailyExpiry: Boolean(t.dailyExpiry),
+        defaultFrequency: t.frequency || t.defaultFrequency || null,
+      });
+    });
+    return { totalTemplates: templates.length, byDepartment };
+  } catch (err) {
+    console.error("Error in executeGetTaskTemplates:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 15: Notifications & API Errors Summary
+async function executeGetNotificationsSummary(params = {}) {
+  try {
+    const limit = Math.min(Math.max(parseInt(params.limit, 10) || 20, 1), 50);
+    const filter = {};
+    if (params.category && params.category !== "all") {
+      filter.category = new RegExp(`^${escapeRegex(params.category)}$`, "i");
+    }
+    if (params.unreadOnly) {
+      filter.isRead = { $ne: true };
+    }
+    const [total, unreadCount, recent, catStats] = await Promise.all([
+      Notification.countDocuments(filter),
+      Notification.countDocuments({ isRead: { $ne: true } }),
+      Notification.find(filter).sort({ createdAt: -1 }).limit(limit).lean(),
+      Notification.aggregate([{ $group: { _id: "$category", count: { $sum: 1 } } }]),
+    ]);
+    const byCategory = {};
+    catStats.forEach((c) => {
+      byCategory[c._id || "general"] = c.count;
+    });
+    return {
+      total,
+      unreadCount,
+      byCategory,
+      recent: recent.map((n) => ({
+        title: n.title,
+        message: (n.message || "").slice(0, 140),
+        category: n.category || "general",
+        severity: n.severity || "info",
+        isRead: Boolean(n.isRead),
+        createdAt: n.createdAt ? new Date(n.createdAt).toISOString().split("T")[0] : "",
+      })),
+    };
+  } catch (err) {
+    console.error("Error in executeGetNotificationsSummary:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 16: Side-by-Side Brand Comparison Matrix
+async function executeGetBrandComparison(params = {}) {
+  try {
+    const now = new Date();
+    const start = params.startDate
+      ? parseTaskDate(params.startDate)
+      : new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = params.endDate
+      ? parseTaskDate(params.endDate)
+      : new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const [companies, tasks, users, adConfigs, igAccounts, gaProps] = await Promise.all([
+      Company.find({ active: { $ne: false } }).lean(),
+      Task.find({ isArchived: { $ne: true }, dueDate: { $gte: start, $lte: end } }).lean(),
+      User.find({ isBlocked: { $ne: true } }).select("assignedCompanies").lean(),
+      BrandAdConfig.find({}).lean(),
+      InstagramAccount.find({}).lean(),
+      GaProperty.find({}).lean(),
+    ]);
+
+    const igIds = igAccounts.map((a) => a._id);
+    const igPosts = igIds.length
+      ? await InstagramPost.find({ accountId: { $in: igIds }, timestamp: { $gte: start, $lte: end } }).lean()
+      : [];
+
+    const comparison = companies
+      .map((comp) => {
+        const keys = new Set(
+          [comp.id, comp._id?.toString(), comp.name].filter(Boolean).map(normalizeText),
+        );
+        const match = (d) => keys.has(normalizeText(d?.companyId));
+        const bTasks = tasks.filter(match);
+        const tStats = summarizeTasksExact(bTasks, now);
+        const staffCount = users.filter((u) =>
+          (u.assignedCompanies || []).some((ac) => keys.has(normalizeText(ac))),
+        ).length;
+        const ad = adConfigs.find(match);
+        const ig = igAccounts.find(match);
+        const bPosts = ig ? igPosts.filter((p) => String(p.accountId) === String(ig._id)) : [];
+        const igEngagement = bPosts.reduce((s, p) => s + (p.likes || 0) + (p.comments || 0), 0);
+
+        return {
+          brand: comp.name,
+          activeStaff: staffCount,
+          tasksTotal: tStats.total,
+          tasksCompleted: tStats.completed,
+          tasksMissed: tStats.missed,
+          tasksPending: tStats.pending,
+          completionRate: tStats.completionRate,
+          ga4Connected: gaProps.some(match),
+          igConnected: Boolean(ig),
+          igPosts: bPosts.length,
+          igEngagement,
+          metaAdsConfigured: Boolean(ad?.metaAds?.enabled && ad?.metaAds?.adAccountId),
+          metaSpend: ad?.metaAdsSnapshot?.spend || 0,
+          metaClicks: ad?.metaAdsSnapshot?.clicks || 0,
+          metaConversions: ad?.metaAdsSnapshot?.conversions || 0,
+        };
+      })
+      .sort((a, b) => b.tasksTotal - a.tasksTotal);
+
+    return {
+      dateRange: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      totalBrands: comparison.length,
+      comparison,
+    };
+  } catch (err) {
+    console.error("Error in executeGetBrandComparison:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 17: Monthly Comparison (side-by-side across last N months)
+async function executeGetMonthlyComparison(params = {}) {
+  try {
+    const monthsBack = Math.min(Math.max(Number(params.months) || 2, 2), 6);
+    const now = new Date();
+    const baseFilter = { isArchived: { $ne: true } };
+    if (params.department && params.department !== "all") {
+      baseFilter.department = new RegExp(`^${escapeRegex(params.department)}$`, "i");
+    }
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) baseFilter.companyId = { $in: buildCompanyMatchValues(comp) };
+    }
+    let matchedUser = null;
+    if (params.employeeName) {
+      matchedUser = await resolveUser(params.employeeName);
+      if (matchedUser) {
+        const uid = String(matchedUser._id);
+        baseFilter.$or = [
+          { employeeId: uid },
+          { employeeId: matchedUser._id },
+          { assignedTo: new RegExp(`^${escapeRegex(matchedUser.email)}$`, "i") },
+          { "subTasks.assignedToInternId": uid },
+        ];
+      }
+    }
+
+    const monthly = [];
+    for (let offset = monthsBack - 1; offset >= 0; offset--) {
+      const start = new Date(now.getFullYear(), now.getMonth() - offset, 1, 0, 0, 0, 0);
+      const end = new Date(now.getFullYear(), now.getMonth() - offset + 1, 0, 23, 59, 59, 999);
+      const label = start.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+      const tasks = await Task.find({ ...baseFilter, dueDate: { $gte: start, $lte: end } }).lean();
+      const stats = summarizeTasksExact(
+        tasks,
+        now,
+        matchedUser?.role === "intern" ? String(matchedUser._id) : null,
+      );
+      monthly.push({
+        month: label,
+        startDate: `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}-01`,
+        endDate: `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, "0")}-${String(end.getDate()).padStart(2, "0")}`,
+        ...stats,
+      });
+    }
+
+    const prev = monthly[monthly.length - 2];
+    const curr = monthly[monthly.length - 1];
+    const pctChange = (c, p) => (p > 0 ? Math.round(((c - p) / p) * 100) : c > 0 ? 100 : 0);
+
+    return {
+      scope: {
+        brand: params.companyName || "All Brands",
+        person: matchedUser ? matchedUser.name : "All Staff",
+        department: params.department || "All Departments",
+      },
+      monthly,
+      changeLatestVsPrevious: {
+        totalGrowthPct: pctChange(curr.total, prev.total),
+        completedGrowthPct: pctChange(curr.completed, prev.completed),
+        completionRateDiff: curr.completionRate - prev.completionRate,
+        missedGrowthPct: pctChange(curr.missed, prev.missed),
+      },
+    };
+  } catch (err) {
+    console.error("Error in executeGetMonthlyComparison:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 18: Compare Specific Employees or Interns Side-by-Side
+async function executeComparePeople(params = {}) {
+  try {
+    const names = Array.isArray(params.names) ? params.names.filter(Boolean) : [];
+    const now = new Date();
+    const defaultStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const defaultEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const start = params.startDate ? parseTaskDate(params.startDate) : defaultStart;
+    const end = params.endDate ? parseTaskDate(params.endDate) : defaultEnd;
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    let users = [];
+    if (names.length > 0) {
+      const resolved = await Promise.all(names.map((n) => resolveUser(n)));
+      users = resolved.filter(Boolean);
+    } else {
+      const roleFilter =
+        params.role && params.role !== "all"
+          ? params.role.toLowerCase()
+          : { $in: ["employee", "intern"] };
+      users = await User.find({ role: roleFilter, isBlocked: { $ne: true } })
+        .select("name email role department assignedCompanies isBlocked")
+        .lean();
+    }
+
+    const tasks = await Task.find({
+      isArchived: { $ne: true },
+      dueDate: { $gte: start, $lte: end },
+    }).lean();
+
+    const getRating = (rate) => {
+      if (rate >= 90) return "Excellent (5★)";
+      if (rate >= 75) return "Good (4★)";
+      if (rate >= 60) return "Average (3★)";
+      if (rate >= 40) return "Below Avg (2★)";
+      return "Needs Work (1★)";
+    };
+
+    const comparison = users
+      .map((u) => {
+        const uid = String(u._id);
+        const uEmail = normalizeText(u.email);
+        const uTasks = tasks.filter((t) => {
+          if (String(t.employeeId) === uid) return true;
+          if (uEmail && normalizeText(t.assignedTo) === uEmail) return true;
+          if (Array.isArray(t.subTasks)) {
+            return t.subTasks.some((st) => String(st.assignedToInternId) === uid);
+          }
+          return false;
+        });
+        const stats = summarizeTasksExact(uTasks, now, u.role === "intern" ? uid : null);
+        return {
+          name: u.name,
+          role: u.role,
+          status: u.isBlocked ? "blocked" : "active",
+          departments: u.department || [],
+          assignedBrandsCount: (u.assignedCompanies || []).length,
+          ...stats,
+          rating: getRating(stats.completionRate),
+        };
+      })
+      .sort((a, b) => b.completionRate - a.completionRate || b.completed - a.completed);
+
+    return {
+      dateRange: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      comparedCount: comparison.length,
+      comparison,
+    };
+  } catch (err) {
+    console.error("Error in executeComparePeople:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 19: Executive Performance Report Summary (with Star Rating)
+async function executeGetPerformanceReport(params = {}) {
+  try {
+    const now = new Date();
+    const period = params.period || "this-month";
+    let start;
+    let end;
+    if (params.startDate && params.endDate) {
+      start = parseTaskDate(params.startDate);
+      end = parseTaskDate(params.endDate);
+    } else if (period === "last-month") {
+      start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      end = new Date(now.getFullYear(), now.getMonth(), 0);
+    } else {
+      start = new Date(now.getFullYear(), now.getMonth(), 1);
+      end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    }
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const taskFilter = { isArchived: { $ne: true }, dueDate: { $gte: start, $lte: end } };
+    let matchedCompany = null;
+    if (params.companyName && params.companyName !== "all") {
+      matchedCompany = await resolveCompany(params.companyName);
+      if (matchedCompany) taskFilter.companyId = { $in: buildCompanyMatchValues(matchedCompany) };
+    }
+    let matchedUser = null;
+    if (params.employeeName) {
+      matchedUser = await resolveUser(params.employeeName);
+      if (matchedUser) {
+        const uid = String(matchedUser._id);
+        taskFilter.$or = [
+          { employeeId: uid },
+          { employeeId: matchedUser._id },
+          { assignedTo: new RegExp(`^${escapeRegex(matchedUser.email)}$`, "i") },
+          { "subTasks.assignedToInternId": uid },
+        ];
+      }
+    }
+
+    const tasks = await Task.find(taskFilter).lean();
+    const stats = summarizeTasksExact(
+      tasks,
+      now,
+      matchedUser?.role === "intern" ? String(matchedUser._id) : null,
+    );
+    const getRating = (rate) => {
+      if (rate >= 90) return "Excellent (5★)";
+      if (rate >= 75) return "Good (4★)";
+      if (rate >= 60) return "Average (3★)";
+      if (rate >= 40) return "Below Avg (2★)";
+      return "Needs Work (1★)";
+    };
+
+    const byDepartment = {};
+    ["SMM", "SEO", "Content", "Sales", "Creative"].forEach((dept) => {
+      const dTasks = tasks.filter((t) => normalizeText(t.department) === normalizeText(dept));
+      if (dTasks.length > 0) {
+        byDepartment[dept] = summarizeTasksExact(
+          dTasks,
+          now,
+          matchedUser?.role === "intern" ? String(matchedUser._id) : null,
+        );
+      }
+    });
+
+    return {
+      reportPeriod: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      scope: {
+        brand: matchedCompany ? matchedCompany.name : "All Brands",
+        person: matchedUser ? `${matchedUser.name} (${matchedUser.role})` : "All Staff",
+      },
+      summary: stats,
+      rating: getRating(stats.completionRate),
+      byDepartment,
+    };
+  } catch (err) {
+    console.error("Error in executeGetPerformanceReport:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 20: Live Google Analytics (GA4) Summary for Connected Brands
+async function executeGetGa4Analytics(params = {}) {
+  try {
+    const now = new Date();
+    const startStr =
+      params.startDate ||
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+    const endStr =
+      params.endDate ||
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+
+    const [companies, gaProps, googleAccts] = await Promise.all([
+      Company.find({ active: { $ne: false } }).lean(),
+      GaProperty.find({}).lean(),
+      GoogleAccount.find({}).lean(),
+    ]);
+
+    const targetCompanies =
+      params.companyName && params.companyName !== "all"
+        ? companies.filter((c) => {
+            const q = normalizeText(params.companyName);
+            return normalizeText(c.name).includes(q) || normalizeText(c.id).includes(q);
+          })
+        : companies;
+
+    const results = targetCompanies.map((comp) => {
+      const keys = new Set(
+        [comp.id, comp._id?.toString(), comp.name].filter(Boolean).map(normalizeText),
+      );
+      const match = (d) => keys.has(normalizeText(d?.companyId));
+      const prop = gaProps.find(match);
+      const acct = googleAccts.find(match);
+      return {
+        brand: comp.name,
+        googleConnected: Boolean(acct),
+        googleEmail: acct?.email || null,
+        ga4PropertyConfigured: Boolean(prop),
+        propertyId: prop?.propertyId || null,
+        propertyName: prop?.propertyName || null,
+      };
+    });
+
+    return {
+      dateRange: `${startStr} to ${endStr}`,
+      connectedCount: results.filter((r) => r.ga4PropertyConfigured).length,
+      brands: results,
+      note: "For live GA4 traffic charts, open Business Intelligence → Marketing → GA4. Live GA4 totals are served by GET /api/google/analytics/overview?companyId=<id>.",
+    };
+  } catch (err) {
+    console.error("Error in executeGetGa4Analytics:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 21: Target Achievement (EmployeeTarget vs Completed Task Quantities)
+async function executeGetTargetAchievement(params = {}) {
+  try {
+    const query = { isLegacyInternData: { $ne: true } };
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) query.companyId = { $in: buildCompanyMatchValues(comp) };
+    }
+    if (params.employeeName) {
+      const user = await resolveUser(params.employeeName);
+      if (user) query.employeeId = user._id;
+    }
+    if (params.department && params.department !== "all") {
+      query.targetType = new RegExp(`^${escapeRegex(params.department)}$`, "i");
+    }
+    if (params.status && params.status !== "all") {
+      query.status = new RegExp(`^${escapeRegex(params.status)}$`, "i");
+    }
+
+    const targets = await EmployeeTarget.find(query)
+      .populate("employeeId", "name role isBlocked")
+      .populate("templateId", "name department")
+      .sort({ endDate: -1 })
+      .limit(50)
+      .lean();
+
+    const items = targets.map((t) => ({
+      employee: t.employeeId?.name || "Unknown",
+      role: t.employeeId?.role || "employee",
+      brand: t.companyId,
+      department: t.targetType,
+      target: t.templateId?.name || t.customName || t.targetType,
+      frequency: t.frequency,
+      targetGoal: t.targetGoal || null,
+      monthlyTarget: t.monthlyTarget || 0,
+      currentValue: t.currentValue || 0,
+      status: t.status,
+      startDate: t.startDate ? new Date(t.startDate).toISOString().split("T")[0] : "",
+      endDate: t.endDate ? new Date(t.endDate).toISOString().split("T")[0] : "",
+      delegationsCount: (t.delegations || []).length,
+    }));
+
+    return {
+      totalReturned: items.length,
+      byStatus: {
+        inProgress: items.filter((i) => i.status === "In Progress").length,
+        completed: items.filter((i) => i.status === "Completed").length,
+        failed: items.filter((i) => i.status === "Failed").length,
+      },
+      targets: items,
+    };
+  } catch (err) {
+    console.error("Error in executeGetTargetAchievement:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 22: Tracked Videos Summary
+async function executeGetTrackedVideos(params = {}) {
+  try {
+    const filter = {};
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) filter.companyId = { $in: buildCompanyMatchValues(comp) };
+    }
+    const videos = await TrackedVideo.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    const claimed = videos.filter((v) => Boolean(v.claimedBy));
+    return {
+      totalVideos: videos.length,
+      claimedCount: claimed.length,
+      unclaimedCount: videos.length - claimed.length,
+      videos: videos.slice(0, 20).map((v) => ({
+        title: v.title || v.name || "Video",
+        brand: v.companyId || "",
+        platform: v.platform || "",
+        claimed: Boolean(v.claimedBy),
+        status: v.status || "",
+      })),
+    };
+  } catch (err) {
+    console.error("Error in executeGetTrackedVideos:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 23: Department Comparison (all 5 departments side-by-side)
+async function executeGetDepartmentComparison(params = {}) {
+  try {
+    const now = new Date();
+    const defaultStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const defaultEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const start = params.startDate ? parseTaskDate(params.startDate) : defaultStart;
+    const end = params.endDate ? parseTaskDate(params.endDate) : defaultEnd;
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const taskFilter = { isArchived: { $ne: true }, dueDate: { $gte: start, $lte: end } };
+    if (params.companyName && params.companyName !== "all") {
+      const comp = await resolveCompany(params.companyName);
+      if (comp) taskFilter.companyId = { $in: buildCompanyMatchValues(comp) };
+    }
+
+    const [tasks, users, templates] = await Promise.all([
+      Task.find(taskFilter).lean(),
+      User.find({ isBlocked: { $ne: true } }).select("role department").lean(),
+      TaskTemplate.find({}).select("department").lean(),
+    ]);
+
+    const depts = ["SMM", "SEO", "Content", "Sales", "Creative"];
+    const comparison = depts.map((dept) => {
+      const key = normalizeText(dept);
+      const dTasks = tasks.filter((t) => normalizeText(t.department) === key);
+      const stats = summarizeTasksExact(dTasks, now);
+      const staffCount = users.filter((u) =>
+        (u.department || []).some((d) => normalizeText(d) === key),
+      ).length;
+      const templateCount = templates.filter((t) => normalizeText(t.department) === key).length;
+      return { department: dept, activeStaff: staffCount, templates: templateCount, ...stats };
+    });
+
+    return {
+      dateRange: `${start.toISOString().split("T")[0]} to ${end.toISOString().split("T")[0]}`,
+      comparison,
+    };
+  } catch (err) {
+    console.error("Error in executeGetDepartmentComparison:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 24: Integration Health Audit (per brand: GA4, YouTube, Instagram, Meta Ads, Google Ads)
+async function executeGetIntegrationStatus() {
+  try {
+    const [companies, googleAccts, gaProps, ytAccts, igAccts, adConfigs] = await Promise.all([
+      Company.find({ active: { $ne: false } }).lean(),
+      GoogleAccount.find({}).lean(),
+      GaProperty.find({}).lean(),
+      YoutubeAccount.find({}).lean(),
+      InstagramAccount.find({}).lean(),
+      BrandAdConfig.find({}).lean(),
+    ]);
+
+    const audit = companies.map((comp) => {
+      const keys = new Set(
+        [comp.id, comp._id?.toString(), comp.name].filter(Boolean).map(normalizeText),
+      );
+      const match = (d) => keys.has(normalizeText(d?.companyId));
+      const ad = adConfigs.find(match);
+      return {
+        brand: comp.name,
+        googleOAuth: googleAccts.some(match),
+        ga4Property: gaProps.some(match),
+        youtube: ytAccts.some(match),
+        instagramMeta: igAccts.some(match),
+        metaAds: {
+          configured: Boolean(ad?.metaAds?.enabled && ad?.metaAds?.adAccountId),
+          lastSyncStatus: ad?.metaAds?.lastSyncStatus || "idle",
+          lastSyncError: ad?.metaAds?.lastSyncError || "",
+        },
+        googleAds: {
+          configured: Boolean(ad?.googleAds?.enabled && ad?.googleAds?.customerId),
+          lastSyncStatus: ad?.googleAds?.lastSyncStatus || "idle",
+          lastSyncError: ad?.googleAds?.lastSyncError || "",
+        },
+      };
+    });
+
+    return {
+      totalBrands: audit.length,
+      summary: {
+        googleConnected: audit.filter((a) => a.googleOAuth).length,
+        ga4Configured: audit.filter((a) => a.ga4Property).length,
+        youtubeConnected: audit.filter((a) => a.youtube).length,
+        instagramConnected: audit.filter((a) => a.instagramMeta).length,
+        metaAdsConfigured: audit.filter((a) => a.metaAds.configured).length,
+        googleAdsConfigured: audit.filter((a) => a.googleAds.configured).length,
+      },
+      audit,
+    };
+  } catch (err) {
+    console.error("Error in executeGetIntegrationStatus:", err);
+    return { error: err.message };
+  }
+}
+
+// Tool 25: One-Shot Executive Briefing (covers entire GoalX workspace in 1 call)
+async function executeGetExecutiveBriefing(params = {}) {
+  try {
+    const [
+      users,
+      tasks,
+      monthly,
+      staff,
+      brands,
+      social,
+      ads,
+      funnel,
+      integrations,
+      unreadAlerts,
+    ] = await Promise.all([
+      executeGetUserSummary({}),
+      executeGetTaskSummary({ period: params.period || "this-month" }),
+      executeGetMonthlyComparison({ months: 2 }),
+      executeGetStaffPerformance({ period: params.period || "this-month" }),
+      executeGetBrandComparison({}),
+      executeGetSocialEngagement({}),
+      executeGetPaidAdsReport({}),
+      executeGetLinkAndLeadFunnel({}),
+      executeGetIntegrationStatus(),
+      Notification.countDocuments({ isRead: { $ne: true } }),
+    ]);
+
+    return {
+      generatedAt: new Date().toISOString().split("T")[0],
+      workforce: users,
+      tasks: tasks.summary,
+      tasksByDepartment: tasks.byDepartment,
+      monthOverMonth: monthly.changeLatestVsPrevious,
+      topPerformers: (staff.rankings || []).slice(0, 5),
+      brandHighlights: (brands.comparison || []).slice(0, 10),
+      socialTotals: {
+        totalIgPosts: (social.brands || []).reduce((s, b) => s + (b.instagram?.posts || 0), 0),
+        totalIgEngagement: (social.brands || []).reduce(
+          (s, b) => s + (b.instagram?.totalEngagement || 0),
+          0,
+        ),
+      },
+      adsTotals: {
+        totalMetaSpend: (ads.brands || []).reduce((s, b) => s + (b.metaAds?.spend || 0), 0),
+        totalMetaClicks: (ads.brands || []).reduce((s, b) => s + (b.metaAds?.clicks || 0), 0),
+        totalMetaConversions: (ads.brands || []).reduce(
+          (s, b) => s + (b.metaAds?.conversions || 0),
+          0,
+        ),
+      },
+      funnel,
+      integrations: integrations.summary,
+      unreadAlerts,
+    };
+  } catch (err) {
+    console.error("Error in executeGetExecutiveBriefing:", err);
+    return { error: err.message };
+  }
+}
+
 // --- Tools Declarations for Gemini Function Calling ---
 const tools = [
   {
     functionDeclarations: [
+      {
+        name: "get_ga4_analytics",
+        description:
+          "Check Google Analytics (GA4) connection status, connected Google email, propertyId, and propertyName per brand.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_target_achievement",
+        description:
+          "Get assigned EmployeeTarget goals (monthlyTarget, targetGoal, status, delegationsCount) filtered by brand, employee, department, or status.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+            employeeName: { type: "STRING", description: "Optional employee name" },
+            department: { type: "STRING", description: "Optional department" },
+            status: { type: "STRING", description: "'In Progress', 'Completed', 'Failed', or 'all'" },
+          },
+        },
+      },
+      {
+        name: "get_tracked_videos",
+        description:
+          "Get tracked videos summary including total, claimed vs unclaimed counts, and recent videos.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+          },
+        },
+      },
+      {
+        name: "get_department_comparison",
+        description:
+          "Compare all 5 departments (SMM, SEO, Content, Sales, Creative) side-by-side across active staff, templates, tasks, completion rate, missed, and pending counts.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_integration_status",
+        description:
+          "Audit connection health and sync errors across ALL brands for Google OAuth, GA4, YouTube, Instagram/Meta, Meta Ads, and Google Ads.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
+        name: "get_executive_briefing",
+        description:
+          "One-shot complete executive briefing combining workforce, tasks, MoM trends, top performers, brands, social engagement, paid ads, links/leads funnel, integrations, and unread alerts. ALWAYS use for 'full report', 'overall status', or 'executive summary'.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            period: { type: "STRING", description: "'this-month' (default) or 'last-month'" },
+          },
+        },
+      },
+      {
+        name: "get_monthly_comparison",
+        description:
+          "Compare task totals, completed, missed, pending, and completion rate month-over-month across the last 2 to 6 months (optionally filtered by brand, employee, intern, or department).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            months: { type: "INTEGER", description: "How many months to compare (2 to 6, default 2)" },
+            companyName: { type: "STRING", description: "Optional brand name" },
+            employeeName: { type: "STRING", description: "Optional employee or intern name" },
+            department: { type: "STRING", description: "Optional department" },
+          },
+        },
+      },
+      {
+        name: "compare_people",
+        description:
+          "Compare specific employees or interns side-by-side (or all active staff of a role) with exact task counts, completion rate, and star rating.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            names: { type: "ARRAY", items: { type: "STRING" }, description: "Optional list of names to compare (e.g. ['Shravan', 'Siva'])" },
+            role: { type: "STRING", description: "Optional: 'employee', 'intern', or 'all'" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_performance_report",
+        description:
+          "Generate a structured performance report with star rating (Excellent/Good/Average/Below Avg/Needs Work) and department breakdown for a brand, employee, intern, or entire company.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+            employeeName: { type: "STRING", description: "Optional employee or intern name" },
+            period: { type: "STRING", description: "'this-month' or 'last-month'" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_missed_and_pending_tasks",
+        description:
+          "List exact missed (dailyExpiry=true past-due) and pending (dailyExpiry=false incomplete) tasks with task title, brand, employee, and due date.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            type: { type: "STRING", description: "'missed', 'pending', or 'both'" },
+            companyName: { type: "STRING", description: "Optional brand name" },
+            employeeName: { type: "STRING", description: "Optional employee or intern name" },
+            department: { type: "STRING", description: "Optional department" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_task_templates",
+        description:
+          "List all configured task templates grouped by department including their dailyExpiry setting.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            department: { type: "STRING", description: "Optional: 'SMM', 'SEO', 'Content', 'Sales', 'Creative', or 'all'" },
+          },
+        },
+      },
+      {
+        name: "get_notifications_summary",
+        description:
+          "Get recent system notifications, unread count, counts by category, and API error alerts (Meta, Instagram, YouTube, GA4).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            category: { type: "STRING", description: "Optional category filter" },
+            unreadOnly: { type: "BOOLEAN", description: "If true, return only unread notifications" },
+            limit: { type: "INTEGER", description: "Max items to return (default 20, max 50)" },
+          },
+        },
+      },
+      {
+        name: "get_brand_comparison",
+        description:
+          "Compare ALL active brands side-by-side across tasks, completion rate, active staff, GA4, Instagram posts/engagement, and Meta Ads spend/clicks/conversions.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_people_directory",
+        description:
+          "List exact NAMES, roles, departments, assigned brands, emails, and blocked status grouped into activeEmployees, blockedEmployees, activeInterns, blockedInterns, and managers. ALWAYS use this when asked to list active/blocked employees, active/blocked interns, or the team directory.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            role: { type: "STRING", description: "'employee', 'intern', 'manager', or 'all'" },
+            status: { type: "STRING", description: "'active', 'blocked', or 'all'" },
+            department: { type: "STRING", description: "Optional: 'seo', 'smm', 'content', 'sales', 'creative', or 'all'" },
+          },
+        },
+      },
+      {
+        name: "get_social_engagement",
+        description:
+          "Get real Instagram posts, likes, comments, engagement rate, top posts, YouTube views/subs, and GA4 connection status across one or all brands.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name (omit or 'all' for all brands)" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_paid_ads_report",
+        description:
+          "Get Meta Ads & Google Ads spend, impressions, clicks, CTR, CPC, conversions/messaging results, ROAS, and top campaigns per brand.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name (omit or 'all' for all brands)" },
+          },
+        },
+      },
+      {
+        name: "get_delegations_summary",
+        description:
+          "Get all automated employee-to-intern task delegation rules, target quantities, status, and whether delegated interns are active or blocked.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+            employeeName: { type: "STRING", description: "Optional employee or intern name" },
+          },
+        },
+      },
+      {
+        name: "get_link_and_lead_funnel",
+        description:
+          "Get tracked link clicks by platform, top performing links, leads by stage/source, conversion rate, and total converted deal value.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            companyName: { type: "STRING", description: "Optional brand name" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
+      {
+        name: "get_holidays_and_schedule",
+        description:
+          "Get holidays, 2nd Saturday, Sundays count, and total working days for a given month and year.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            year: { type: "INTEGER", description: "Optional year (defaults to current year)" },
+            month: { type: "INTEGER", description: "Optional month 1-12 (defaults to current month)" },
+          },
+        },
+      },
+      {
+        name: "get_staff_performance",
+        description:
+          "Get ranked performance stats (total, completed, missed, today, upcoming, completionRate) for ALL active employees or interns in one call. ALWAYS use this when asked 'which intern is performing best', 'top employee', 'compare interns', or staff rankings.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            role: { type: "STRING", description: "'intern', 'employee', or 'all'" },
+            department: { type: "STRING", description: "Optional: 'SMM', 'SEO', 'Content', 'Sales', 'Creative', or 'all'" },
+            period: { type: "STRING", description: "'this-month' (default), 'last-month', or 'all-time'" },
+            startDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+            endDate: { type: "STRING", description: "Optional YYYY-MM-DD" },
+          },
+        },
+      },
       {
         name: "get_user_summary",
         description:
@@ -662,6 +2172,26 @@ const tools = [
 
 async function runToolCall(functionCall) {
   const { name, args } = functionCall;
+  if (name === "get_ga4_analytics") return executeGetGa4Analytics(args);
+  if (name === "get_target_achievement") return executeGetTargetAchievement(args);
+  if (name === "get_tracked_videos") return executeGetTrackedVideos(args);
+  if (name === "get_department_comparison") return executeGetDepartmentComparison(args);
+  if (name === "get_integration_status") return executeGetIntegrationStatus(args);
+  if (name === "get_executive_briefing") return executeGetExecutiveBriefing(args);
+  if (name === "get_monthly_comparison") return executeGetMonthlyComparison(args);
+  if (name === "compare_people") return executeComparePeople(args);
+  if (name === "get_performance_report") return executeGetPerformanceReport(args);
+  if (name === "get_missed_and_pending_tasks") return executeGetMissedAndPendingTasks(args);
+  if (name === "get_task_templates") return executeGetTaskTemplates(args);
+  if (name === "get_notifications_summary") return executeGetNotificationsSummary(args);
+  if (name === "get_brand_comparison") return executeGetBrandComparison(args);
+  if (name === "get_people_directory") return executeGetPeopleDirectory(args);
+  if (name === "get_social_engagement") return executeGetSocialEngagement(args);
+  if (name === "get_paid_ads_report") return executeGetPaidAdsReport(args);
+  if (name === "get_delegations_summary") return executeGetDelegationsSummary(args);
+  if (name === "get_link_and_lead_funnel") return executeGetLinkAndLeadFunnel(args);
+  if (name === "get_holidays_and_schedule") return executeGetHolidaysAndSchedule(args);
+  if (name === "get_staff_performance") return executeGetStaffPerformance(args);
   if (name === "get_user_summary") return executeGetUserSummary(args);
   if (name === "get_task_summary") return executeGetTaskSummary(args);
   if (name === "get_brand_summary") return executeGetBrandSummary(args);
@@ -677,9 +2207,29 @@ Today's date is ${new Date().toISOString().split("T")[0]}.
 
 CRITICAL DATA ACCURACY RULES:
 1. NEVER GUESS OR COUNT LIST ITEMS: Always call the exact aggregation tools:
+   - 'get_executive_briefing' for full/overall status, executive summaries, or CEO briefings (1 call covers everything!)
+   - 'get_integration_status' for auditing GA4, YouTube, Instagram, Meta Ads & Google Ads connection health/errors
+   - 'get_department_comparison' for comparing SMM, SEO, Content, Sales & Creative side-by-side
+   - 'get_target_achievement' for assigned EmployeeTarget goals and statuses
+   - 'get_ga4_analytics' for GA4 property status & connected Google accounts
+   - 'get_tracked_videos' for tracked videos and claimed/unclaimed counts
+   - 'get_monthly_comparison' for month-over-month comparisons (last 2–6 months)
+   - 'compare_people' for comparing specific employees or interns side-by-side
+   - 'get_performance_report' for generating structured performance reports with star ratings
+   - 'get_brand_comparison' for side-by-side comparison of all brands across tasks, staff, GA4, IG & Meta Ads
+   - 'get_missed_and_pending_tasks' for listing specific missed vs pending tasks
+   - 'get_task_templates' for configured task templates and dailyExpiry rules
+   - 'get_notifications_summary' for unread alerts, API errors & recent notifications
+   - 'get_people_directory' for listing active/blocked employees, active/blocked interns, managers, departments & assigned brands
+   - 'get_staff_performance' for ranking or comparing employees or interns
    - 'get_user_summary' for employee/intern/manager headcounts
    - 'get_task_summary' for task counts (completed, missed, today, upcoming, completionRate) across brands, departments, employees, or interns
-   - 'get_brand_summary' for brand-level performance, leads, clicks, and Meta/Google Ads status
+   - 'get_brand_summary' for brand-level overview performance
+   - 'get_social_engagement' for Instagram posts, likes, comments, engagement rate, top posts, YouTube & GA4 status
+   - 'get_paid_ads_report' for Meta Ads & Google Ads spend, clicks, CTR, CPC, conversions, ROAS, and top campaigns
+   - 'get_delegations_summary' for employee-to-intern automated delegation rules
+   - 'get_link_and_lead_funnel' for tracked links, click sources, leads, stages, conversion rate & deal value
+   - 'get_holidays_and_schedule' for holidays, 2nd Saturday, Sundays & working days
    - 'count_documents' or 'query_database' for specific record lookups
 2. MUTUALLY EXCLUSIVE TASK BUCKETS: In GoalX, Total Tasks = Completed + Missed + Today + Upcoming. Never double-count.
 3. DISTINGUISH ROLES: Clearly separate Employee, Intern, and Manager counts, and Active vs Blocked status.
@@ -701,8 +2251,8 @@ CRITICAL DATA ACCURACY RULES:
   const modelEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${geminiApiKey}`;
   let aiMessageText = "";
 
-  // Allow up to 3 tool-call rounds for multi-metric questions
-  for (let round = 0; round < 3; round++) {
+  // Allow up to 5 tool-call rounds for multi-metric questions
+  for (let round = 0; round < 5; round++) {
     const response = await axios.post(
       modelEndpoint,
       {
@@ -743,6 +2293,31 @@ CRITICAL DATA ACCURACY RULES:
       });
     }
     formattedHistory.push({ role: "user", parts: responseParts });
+  }
+
+  // Fallback synthesis turn: if all tool rounds were used without a final text reply,
+  // force Gemini to summarize the gathered tool results with tool calling disabled.
+  if (!aiMessageText) {
+    formattedHistory.push({
+      role: "user",
+      parts: [{ text: "Please provide the final clear summary based on the data already retrieved above." }],
+    });
+    const finalRes = await axios.post(
+      modelEndpoint,
+      {
+        system_instruction: { parts: { text: systemPrompt } },
+        contents: formattedHistory,
+        tools,
+        toolConfig: { functionCallingConfig: { mode: "NONE" } },
+        generationConfig: { temperature: 0.1 },
+      },
+      { headers: { "Content-Type": "application/json" } },
+    );
+    const finalParts = finalRes.data?.candidates?.[0]?.content?.parts || [];
+    aiMessageText = finalParts
+      .filter((p) => p.text)
+      .map((p) => p.text)
+      .join("\n");
   }
 
   if (!aiMessageText) {
