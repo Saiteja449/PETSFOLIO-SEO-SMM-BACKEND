@@ -314,18 +314,61 @@ export const generateBatchTasks = async (employeeId, companyId, assignments, ref
         endDate: { $gte: monthStart }
       });
 
-      const delegations =
+      const rawDelegations =
         currentTarget?.delegations?.length > 0
           ? currentTarget.delegations
           : Array.isArray(assignment.delegations)
             ? assignment.delegations
             : [];
 
+      // Exclude blocked interns from automated delegations
+      let delegations = rawDelegations;
+      if (rawDelegations.length > 0) {
+        const internIds = rawDelegations.map((d) => String(d.internId?._id || d.internId)).filter(Boolean);
+        const activeInterns = await User.find({
+          _id: { $in: internIds },
+          isBlocked: { $ne: true },
+        })
+          .select("_id")
+          .lean();
+        const activeIdSet = new Set(activeInterns.map((u) => String(u._id)));
+        delegations = rawDelegations.filter((d) =>
+          activeIdSet.has(String(d.internId?._id || d.internId)),
+        );
+      }
+
+      // Backfill missing delegations onto existing uncompleted tasks from today onward
+      if (delegations.length > 0 && tasksToKeep.length > 0) {
+        for (const kept of tasksToKeep) {
+          if (kept.status === "completed") continue;
+          const taskDue = kept.dueDate ? new Date(kept.dueDate) : null;
+          if (!taskDue || taskDue < today) continue;
+          const existingIds = new Set(
+            (kept.subTasks || []).map((st) => String(st.assignedToInternId)),
+          );
+          const toAdd = delegations
+            .filter((d) => !existingIds.has(String(d.internId?._id || d.internId)))
+            .map((d) => ({
+              assignedToInternId: String(d.internId?._id || d.internId),
+              assignedByEmployeeId: employeeId,
+              targetQuantity: d.targetQuantity,
+              notes: d.notes || "",
+              status: "notstarted",
+            }));
+          if (toAdd.length > 0) {
+            await model.updateOne(
+              { _id: kept._id },
+              { $push: { subTasks: { $each: toAdd } } },
+            );
+          }
+        }
+      }
+
       const newDocs = adjustedEntries.map((entry) => {
         const doc = buildDocument(entry);
         if (delegations.length > 0) {
           doc.subTasks = delegations.map(d => ({
-            assignedToInternId: d.internId,
+            assignedToInternId: String(d.internId?._id || d.internId),
             assignedByEmployeeId: employeeId,
             targetQuantity: d.targetQuantity,
             notes: d.notes || '',

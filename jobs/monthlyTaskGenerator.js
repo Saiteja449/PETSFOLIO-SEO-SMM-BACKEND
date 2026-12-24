@@ -140,6 +140,10 @@ export const runMonthlyTaskGeneration = async (referenceDate = new Date()) => {
   };
 };
 
+export const runMonthlyDelegationSync = async (referenceDate = new Date()) => {
+  return runMonthlyTaskGeneration(referenceDate);
+};
+
 export const setupMonthlyTaskGenerator = () => {
   cron.schedule(
     '0 0 1 * *',

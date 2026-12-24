@@ -73,7 +73,7 @@ export const saveProperty = async (req, res) => {
     if (property) {
       property.propertyId = propertyId;
       property.propertyName = propertyName;
-      await property.save();
+      await property.save();  
     } else {
       property = new GaProperty({
         accountId: account._id,
@@ -112,7 +112,8 @@ const fetchAnalyticsData = async (companyId, dateRange, dimensions, metrics) => 
       property: `properties/${property.propertyId}`,
       dateRanges: [dateRange || { startDate: '30daysAgo', endDate: 'today' }],
       dimensions: dimensions.map(name => ({ name })),
-      metrics: metrics.map(name => ({ name }))
+      metrics: metrics.map(name => ({ name })),
+      metricAggregations: ['TOTAL'],
     });
     return response;
   } catch (error) {
@@ -142,17 +143,26 @@ export const getOverview = async (req, res) => {
     const response = await fetchAnalyticsData(companyId, dateRange, ['date'], metrics);
     
     // Process response for overview cards
-    let totals = {};
-    metrics.forEach((m, idx) => totals[m] = 0);
-    
-    // Simple sum for demo (averages need correct math but this is for structure)
-    if (response.rows && response.rows.length > 0) {
-      // In real scenario, totals are in response.totals
-      if (response.totals && response.totals.length > 0) {
-        response.totals[0].metricValues.forEach((val, idx) => {
-           totals[metrics[idx]] = val.value;
-        });
-      }
+    const totals = {};
+    metrics.forEach((m) => {
+      totals[m] = 0;
+    });
+
+    if (response.totals && response.totals.length > 0) {
+      response.totals[0].metricValues.forEach((val, idx) => {
+        totals[metrics[idx]] = Number(val.value || 0);
+      });
+    } else if (response.rows && response.rows.length > 0) {
+      const rateMetrics = new Set(['engagementRate', 'bounceRate', 'averageSessionDuration']);
+      metrics.forEach((m, idx) => {
+        const sum = response.rows.reduce(
+          (acc, row) => acc + Number(row.metricValues?.[idx]?.value || 0),
+          0,
+        );
+        totals[m] = rateMetrics.has(m)
+          ? Number((sum / response.rows.length).toFixed(4))
+          : sum;
+      });
     }
 
     res.status(200).json({ success: true, totals, trend: response.rows });
