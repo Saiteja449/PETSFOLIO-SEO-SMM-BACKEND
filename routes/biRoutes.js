@@ -2354,6 +2354,42 @@ CRITICAL DATA ACCURACY RULES:
   return { reply: aiMessageText, sessionId: chatSession._id };
 }
 
+// 3b. Append a message (e.g., from Live Voice) to a chat session, creating one if needed
+router.post("/sessions/append", async (req, res) => {
+  try {
+    const { sessionId, role, text } = req.body || {};
+    if (!role || !["user", "model"].includes(role) || !text || !String(text).trim()) {
+      return res.status(400).json({ error: "Valid role ('user' or 'model') and text are required" });
+    }
+    const cleanText = String(text).trim();
+
+    let session = null;
+    if (sessionId) {
+      session = await BIChatSession.findOne({ _id: sessionId, userId: req.user._id });
+    }
+
+    if (!session) {
+      const title =
+        role === "user"
+          ? cleanText.substring(0, 32) + (cleanText.length > 32 ? "..." : "")
+          : "Live Voice Analysis";
+      session = new BIChatSession({
+        userId: req.user._id,
+        title,
+        messages: [{ role, text: cleanText }],
+      });
+    } else {
+      session.messages.push({ role, text: cleanText });
+    }
+
+    await session.save();
+    res.json({ success: true, sessionId: session._id, title: session.title });
+  } catch (error) {
+    console.error("Error appending voice message to session:", error);
+    res.status(500).json({ error: "Failed to save chat history" });
+  }
+});
+
 // 4. Chat with BI Assistant
 router.post("/chat", async (req, res) => {
   try {
