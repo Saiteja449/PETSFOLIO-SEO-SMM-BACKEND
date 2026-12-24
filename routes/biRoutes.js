@@ -2423,4 +2423,69 @@ router.get("/monthly-report-preview/:userId", async (req, res) => {
   }
 });
 
+// 7. Mint an ephemeral token for Gemini Live Voice BI Analyst (keeps GEMINI_API_KEY server-side)
+router.post("/live-token", async (req, res) => {
+  try {
+    const geminiApiKey = process.env.GEMINI_API_KEY;
+    if (!geminiApiKey) {
+      return res.status(500).json({ error: "Gemini API key is missing on server" });
+    }
+
+    const model = process.env.GEMINI_LIVE_MODEL || "gemini-live-1";
+    const now = Date.now();
+    const expireTime = new Date(now + 30 * 60 * 1000).toISOString();
+    const newSessionExpireTime = new Date(now + 2 * 60 * 1000).toISOString();
+
+    const tokenRes = await axios.post(
+      `https://generativelanguage.googleapis.com/v1beta/auth_tokens?key=${geminiApiKey}`,
+      {
+        uses: 1,
+        expireTime,
+        newSessionExpireTime,
+      },
+      { headers: { "Content-Type": "application/json" }, timeout: 15000 },
+    );
+
+    const token = tokenRes.data?.name;
+    if (!token) {
+      return res.status(500).json({ error: "Failed to mint ephemeral Live API token" });
+    }
+
+    const voiceSystemPrompt = `You are the GoalX Voice Business Intelligence Analyst.
+Today's date is ${new Date().toISOString().split("T")[0]}.
+Keep spoken answers concise, crisp, and natural (2-4 sentences unless asked for detail).
+ALWAYS call the exact GoalX tools before quoting numbers — never guess or fabricate metrics.
+In GoalX: Total Tasks = Completed + Missed + Today + Upcoming. Separate active vs blocked staff clearly.`;
+
+    res.json({
+      success: true,
+      token,
+      model,
+      systemPrompt: voiceSystemPrompt,
+      tools,
+    });
+  } catch (error) {
+    const detail = error.response?.data?.error?.message || error.message || "Failed to create live voice token";
+    console.error("Error minting Gemini Live token:", detail);
+    res.status(500).json({ error: detail });
+  }
+});
+
+// 8. Execute a single BI tool call (used by Gemini Live Voice sessions)
+router.post("/tool", async (req, res) => {
+  try {
+    const { name, args } = req.body || {};
+    if (!name || typeof name !== "string") {
+      return res.status(400).json({ error: "Tool name is required" });
+    }
+    const startTime = Date.now();
+    const result = await runToolCall({ name, args: args || {} });
+    console.log(`[BI Live Tool] ${name} executed in ${Date.now() - startTime}ms`, { args });
+    res.json({ success: true, result });
+  } catch (error) {
+    console.error("Error executing BI live tool:", error.message);
+    res.status(500).json({ error: error.message || "Tool execution failed" });
+  }
+});
+
 export default router;
